@@ -1490,12 +1490,15 @@ fn load_or_generate_host_key(path: &PathBuf) -> Result<PrivateKey> {
         return Ok(key);
     }
 
-    // The mode of a directory that others use, such as /etc/ssh, stays.
-    if let Some(parent) = path.parent().filter(|parent| !parent.exists()) {
-        std::fs::create_dir_all(parent)
-            .with_context(|| format!("failed to create {}", parent.display()))?;
-        ensure_private_host_key_directory(parent)
-            .with_context(|| format!("failed to secure {}", parent.display()))?;
+    if let Some(parent) = path.parent() {
+        if parent.exists() {
+            verify_host_key_directory(parent)?;
+        } else {
+            std::fs::create_dir_all(parent)
+                .with_context(|| format!("failed to create {}", parent.display()))?;
+            ensure_private_host_key_directory(parent)
+                .with_context(|| format!("failed to secure {}", parent.display()))?;
+        }
     }
 
     let mut rng = UnwrapErr(getrandom::SysRng);
@@ -1535,6 +1538,31 @@ fn verify_private_host_key_file_permissions(path: &std::path::Path) -> Result<()
 
 #[cfg(not(unix))]
 fn verify_private_host_key_file_permissions(_path: &std::path::Path) -> Result<()> {
+    Ok(())
+}
+
+/// Others may read a directory such as /etc/ssh, so its mode stays. Whoever can
+/// write it can replace the key.
+#[cfg(unix)]
+fn verify_host_key_directory(path: &std::path::Path) -> Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+
+    let mode = std::fs::metadata(path)
+        .with_context(|| format!("failed to stat {}", path.display()))?
+        .permissions()
+        .mode()
+        & 0o777;
+    if mode & 0o022 != 0 {
+        anyhow::bail!(
+            "no host key is made in {}, which others can write (mode {mode:03o})",
+            path.display()
+        );
+    }
+    Ok(())
+}
+
+#[cfg(not(unix))]
+fn verify_host_key_directory(_path: &std::path::Path) -> Result<()> {
     Ok(())
 }
 
@@ -1849,17 +1877,57 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn tightens_host_key_parent_directory_permissions() {
+    fn makes_host_keys_only_in_directories_of_their_own() {
         let tempdir = TempDir::new().unwrap();
-        let parent = tempdir.path().join("config");
-        std::fs::create_dir_all(&parent).unwrap();
-        std::fs::set_permissions(&parent, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let mode = |path: &std::path::Path| {
+            std::fs::metadata(path).unwrap().permissions().mode() & 0o777
+        };
 
-        let host_key_path = parent.join("ssh_host_ed25519_key");
-        load_or_generate_host_key(&host_key_path).unwrap();
+        let made = tempdir.path().join("made");
+        load_or_generate_host_key(&made.join("ssh_host_ed25519_key")).unwrap();
+        assert_eq!(mode(&made), 0o700);
 
-        let mode = std::fs::metadata(&parent).unwrap().permissions().mode() & 0o777;
-        assert_eq!(mode, 0o700);
+        for (name, existing, usable) in [("read", 0o755, true), ("written", 0o777, false)] {
+            let directory = tempdir.path().join(name);
+            std::fs::create_dir(&directory).unwrap();
+            std::fs::set_permissions(&directory, std::fs::Permissions::from_mode(existing))
+                .unwrap();
+            let key = directory.join("ssh_host_ed25519_key");
+            assert_eq!(load_or_generate_host_key(&key).is_ok(), usable, "{name}");
+            assert_eq!(key.exists(), usable, "{name}");
+            assert_eq!(mode(&directory), existing, "{name}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn loads_every_usable_host_key_and_never_replaces_one() {
+        let tempdir = TempDir::new().unwrap();
+        let path = |name: &str| tempdir.path().join(name);
+        let write = |name: &str, algorithm: Algorithm| {
+            PrivateKey::random(&mut UnwrapErr(getrandom::SysRng), algorithm)
+                .unwrap()
+                .write_openssh_file(&path(name), ssh_key::LineEnding::LF)
+                .unwrap();
+        };
+        let curve = ssh_key::EcdsaCurve::NistP256;
+        let paths = [path("ed25519"), path("ecdsa")];
+
+        write("ecdsa", Algorithm::Ecdsa { curve });
+        let keys = load_host_keys(&paths).unwrap();
+        assert_eq!(keys.len(), 1);
+        assert_eq!(keys[0].algorithm(), Algorithm::Ecdsa { curve });
+        assert!(!path("ed25519").exists());
+
+        write("ed25519", Algorithm::Ed25519);
+        assert_eq!(load_host_keys(&paths).unwrap().len(), 2);
+
+        std::fs::set_permissions(path("ed25519"), std::fs::Permissions::from_mode(0o644)).unwrap();
+        assert_eq!(load_host_keys(&paths).unwrap().len(), 1);
+        std::fs::remove_file(path("ecdsa")).unwrap();
+        let before = std::fs::read(path("ed25519")).unwrap();
+        assert!(load_host_keys(&paths).is_err());
+        assert_eq!(std::fs::read(path("ed25519")).unwrap(), before);
     }
 
     #[cfg(unix)]
