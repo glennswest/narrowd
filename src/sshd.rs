@@ -1475,7 +1475,10 @@ fn login_user_matches_daemon(requested_user: &str, daemon_username: &str) -> boo
 fn is_user_key_algorithm_allowed(algorithm: &ssh_key::Algorithm) -> bool {
     matches!(
         algorithm,
-        ssh_key::Algorithm::Ed25519 | ssh_key::Algorithm::SkEd25519
+        ssh_key::Algorithm::Ed25519
+            | ssh_key::Algorithm::SkEd25519
+            | ssh_key::Algorithm::Ecdsa { .. }
+            | ssh_key::Algorithm::SkEcdsaSha2NistP256
     )
 }
 
@@ -1636,6 +1639,10 @@ mod tests {
         assert!(is_user_key_algorithm_allowed(
             &ssh_key::Algorithm::SkEd25519
         ));
+        assert!(is_user_key_algorithm_allowed(&ssh_key::Algorithm::Ecdsa {
+            curve: ssh_key::EcdsaCurve::NistP256,
+        }));
+        assert!(is_user_key_algorithm_allowed(&ssh_key::Algorithm::SkEcdsaSha2NistP256));
         assert!(!is_user_key_algorithm_allowed(&ssh_key::Algorithm::Dsa));
         assert!(!is_user_key_algorithm_allowed(&ssh_key::Algorithm::Rsa {
             hash: None
