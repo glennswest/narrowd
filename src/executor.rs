@@ -1460,19 +1460,25 @@ async fn handle_piped_service_input<R>(
     pid: u32,
     kill_tx: mpsc::Sender<()>,
     reader: &mut R,
-    mut stdin: ChildStdin,
+    stdin: ChildStdin,
 ) -> Result<()>
 where
     R: AsyncRead + Unpin,
 {
     #[cfg(unix)]
     let _ = &kill_tx;
+    // Only dropping the pipe closes it; ChildStdin::shutdown() does not.
+    let mut stdin = Some(stdin);
 
     while let Some(message) = read_session_message(reader).await? {
         match message {
             ProcessInput::Data(data) => {
-                if stdin.write_all(&data).await.is_err() {
-                    break;
+                // A program may close its input and run on, so signals and the
+                // client's close still have to be read.
+                if let Some(pipe) = stdin.as_mut()
+                    && pipe.write_all(&data).await.is_err()
+                {
+                    stdin = None;
                 }
             }
             ProcessInput::Signal(signal) => {
@@ -1482,7 +1488,7 @@ where
                 let _ = (pid, signal); // signals are not supported on non-Unix
             }
             ProcessInput::Eof => {
-                let _ = stdin.shutdown().await;
+                stdin = None;
             }
             ProcessInput::Close => {
                 #[cfg(unix)]
@@ -1495,7 +1501,6 @@ where
         }
     }
 
-    let _ = stdin.shutdown().await;
     Ok(())
 }
 
