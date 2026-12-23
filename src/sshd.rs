@@ -1211,7 +1211,17 @@ async fn bridge_process_channel(channel: Channel<Msg>, stream: ServiceStream) ->
         tokio::spawn(async move { handle_process_input(&mut chan_read, &mut stream_write).await });
     let mut exit_status = None;
 
-    while let Some(message) = read_process_message(&mut stream_read).await? {
+    loop {
+        // The executor's socket is reset when the program exits with input
+        // left unread. The client must still get its exit status and close.
+        let message = match read_process_message(&mut stream_read).await {
+            Ok(Some(message)) => message,
+            Ok(None) => break,
+            Err(err) => {
+                debug!("process stream ended: {err:#}");
+                break;
+            }
+        };
         match message {
             ProcessOutput::Stdout(data) => {
                 if chan_write.data_bytes(data).await.is_err() {
