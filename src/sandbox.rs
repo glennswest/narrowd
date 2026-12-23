@@ -45,19 +45,20 @@ mod linux {
         prctl::set_no_new_privs().context("failed to set no_new_privs")
     }
 
-    pub fn apply_preauth_sandbox(authorized_keys_file: &Path) -> Result<()> {
-        let authorized_keys_root = install_authorized_keys_landlock(authorized_keys_file)?;
+    /// Without a keys file, no file at all can be opened.
+    pub fn apply_preauth_sandbox(authorized_keys_file: Option<&Path>) -> Result<()> {
+        let root = install_landlock(authorized_keys_file)?;
         install_preauth_seccomp_filter()?;
         info!(
             "applied pre-auth sandbox: landlock_root={} seccomp=filter",
-            authorized_keys_root.display()
+            root.map_or("none".to_string(), |root| root.display().to_string())
         );
         Ok(())
     }
 
     pub fn internal_probe(authorized_keys_file: &Path) -> Result<String> {
         enable_no_new_privs()?;
-        apply_preauth_sandbox(authorized_keys_file)?;
+        apply_preauth_sandbox(Some(authorized_keys_file))?;
 
         let read_back = fs::read_to_string(authorized_keys_file)
             .with_context(|| format!("failed to read {}", authorized_keys_file.display()))?;
@@ -93,7 +94,7 @@ mod linux {
 
     pub fn internal_default_deny_probe(authorized_keys_file: &Path) -> Result<()> {
         enable_no_new_privs()?;
-        apply_preauth_sandbox(authorized_keys_file)?;
+        apply_preauth_sandbox(Some(authorized_keys_file))?;
 
         let name = CString::new("narrowd-seccomp-default-deny-probe")
             .expect("probe CString should not contain interior NUL bytes");
@@ -101,36 +102,40 @@ mod linux {
         Ok(())
     }
 
-    fn install_authorized_keys_landlock(authorized_keys_file: &Path) -> Result<PathBuf> {
-        let authorized_keys_root =
-            nearest_existing_directory(authorized_keys_file).with_context(|| {
-                format!(
-                    "failed to find an existing directory for {}",
-                    authorized_keys_file.display()
-                )
-            })?;
-        let allowed_access = AccessFs::ReadFile | AccessFs::ReadDir;
-        let status = Ruleset::default()
+    fn install_landlock(authorized_keys_file: Option<&Path>) -> Result<Option<PathBuf>> {
+        let root = authorized_keys_file
+            .map(|file| {
+                nearest_existing_directory(file).with_context(|| {
+                    format!("failed to find an existing directory for {}", file.display())
+                })
+            })
+            .transpose()?;
+        let mut ruleset = Ruleset::default()
             .set_compatibility(CompatLevel::HardRequirement)
             .handle_access(AccessFs::from_all(ABI::V1))
             .context("failed to configure the Landlock ABI v1 access rights")?
             .create()
-            .context("failed to create the Landlock ruleset")?
-            .add_rule(PathBeneath::new(
-                PathFd::new(&authorized_keys_root).with_context(|| {
-                    format!(
-                        "failed to open sandbox root {} for Landlock",
-                        authorized_keys_root.display()
-                    )
-                })?,
-                allowed_access,
-            ))
-            .with_context(|| {
+            .context("failed to create the Landlock ruleset")?;
+        if let Some(root) = &root {
+            let directory = PathFd::new(root).with_context(|| {
                 format!(
-                    "failed to add a Landlock read-only rule for {}",
-                    authorized_keys_root.display()
+                    "failed to open sandbox root {} for Landlock",
+                    root.display()
                 )
-            })?
+            })?;
+            ruleset = ruleset
+                .add_rule(PathBeneath::new(
+                    directory,
+                    AccessFs::ReadFile | AccessFs::ReadDir,
+                ))
+                .with_context(|| {
+                    format!(
+                        "failed to add a Landlock read-only rule for {}",
+                        root.display()
+                    )
+                })?;
+        }
+        let status = ruleset
             .restrict_self()
             .context("failed to apply the Landlock pre-auth sandbox")?;
 
@@ -138,7 +143,7 @@ mod linux {
             anyhow::bail!("Landlock sandbox was not fully enforced: {status:?}");
         }
 
-        Ok(authorized_keys_root)
+        Ok(root)
     }
 
     fn install_preauth_seccomp_filter() -> Result<()> {
@@ -346,12 +351,12 @@ pub fn enable_no_new_privs() -> Result<()> {
 }
 
 #[cfg(target_os = "linux")]
-pub fn apply_preauth_sandbox(authorized_keys_file: &Path) -> Result<()> {
+pub fn apply_preauth_sandbox(authorized_keys_file: Option<&Path>) -> Result<()> {
     linux::apply_preauth_sandbox(authorized_keys_file)
 }
 
 #[cfg(not(target_os = "linux"))]
-pub fn apply_preauth_sandbox(_authorized_keys_file: &Path) -> Result<()> {
+pub fn apply_preauth_sandbox(_authorized_keys_file: Option<&Path>) -> Result<()> {
     Ok(())
 }
 

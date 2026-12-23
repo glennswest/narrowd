@@ -181,8 +181,13 @@ impl fmt::Display for ExecMode {
 pub struct AppConfig {
     pub listen_address: String,
     pub port: u16,
-    pub host_key: PathBuf,
+    /// Those that exist are used. The first is made if none can be used.
+    pub host_keys: Vec<PathBuf>,
+    /// The keys of the daemon's own user, unless `accounts` is set.
     pub authorized_keys_file: PathBuf,
+    /// Set for root: every local user can log in, as with OpenSSH.
+    #[cfg(unix)]
+    pub accounts: Option<crate::executor::AccountPolicy>,
     pub shell: PathBuf,
     pub exec_mode: ExecMode,
     pub permit_tty: bool,
@@ -240,10 +245,33 @@ impl AppConfig {
         let home = dirs::home_dir().context("unable to determine home directory")?;
         let config_root = dirs::config_dir().unwrap_or_else(|| home.join(".config"));
 
+        #[cfg(unix)]
+        let root = nix::unistd::geteuid().is_root();
+        #[cfg(not(unix))]
+        let root = false;
+        let host_keys = if root {
+            ["ed25519", "ecdsa", "rsa"]
+                .map(|kind| PathBuf::from(format!("/etc/ssh/ssh_host_{kind}_key")))
+                .to_vec()
+        } else {
+            vec![config_root.join("narrowd/ssh_host_ed25519_key")]
+        };
+
         Ok(Self {
             listen_address: "0.0.0.0".to_string(),
             port: 2222,
-            host_key: config_root.join("narrowd/ssh_host_ed25519_key"),
+            host_keys,
+            #[cfg(unix)]
+            accounts: root.then(|| crate::executor::AccountPolicy {
+                keys_files: crate::executor::DEFAULT_KEYS_FILES
+                    .map(String::from)
+                    .to_vec(),
+                allow_users: Vec::new(),
+                strict_modes: true,
+                max_size: 0,
+                max_entries: 0,
+                shell: None,
+            }),
             authorized_keys_file: home.join(".ssh/authorized_keys"),
             shell: PathBuf::from(if cfg!(windows) {
                 "powershell.exe"
@@ -285,7 +313,12 @@ impl AppConfig {
         })
     }
 
-    fn validate(&self) -> Result<()> {
+    fn validate(&mut self) -> Result<()> {
+        #[cfg(unix)]
+        if let Some(accounts) = &mut self.accounts {
+            accounts.max_size = self.authorized_keys_max_size;
+            accounts.max_entries = self.authorized_keys_max_entries;
+        }
         if self.permit_exec {
             self.exec_mode.validate_shell(&self.shell)?;
         }
@@ -294,6 +327,7 @@ impl AppConfig {
     }
 
     fn apply_text(&mut self, text: &str, base_dir: &Path) -> Result<()> {
+        let mut host_keys = Vec::new();
         for (idx, raw_line) in text.lines().enumerate() {
             let line_number = idx + 1;
             let line = raw_line.split('#').next().unwrap_or("").trim();
@@ -318,13 +352,41 @@ impl AppConfig {
                     self.listen_address = values.join(" ");
                 }
                 "hostkey" => {
-                    self.host_key = resolve_config_path(&values.join(" "), base_dir)?;
+                    host_keys.push(resolve_config_path(&values.join(" "), base_dir)?);
                 }
                 "authorizedkeysfile" => {
+                    #[cfg(unix)]
+                    if let Some(accounts) = &mut self.accounts {
+                        accounts.keys_files = values.iter().map(ToString::to_string).collect();
+                        continue;
+                    }
                     self.authorized_keys_file = resolve_config_path(&values.join(" "), base_dir)?;
+                }
+                "allowusers" => {
+                    // A pattern that is not understood must not let anybody in.
+                    if let Some(user) = values.iter().find(|user| user.contains(['*', '?', '!', '@']))
+                    {
+                        bail!("AllowUsers takes names and no pattern such as {user} on line {line_number}");
+                    }
+                    #[cfg(unix)]
+                    if let Some(accounts) = &mut self.accounts {
+                        accounts.allow_users.extend(values.iter().map(ToString::to_string));
+                    }
+                }
+                "strictmodes" => {
+                    let _strict = parse_bool(values[0])
+                        .with_context(|| format!("invalid StrictModes on line {line_number}"))?;
+                    #[cfg(unix)]
+                    if let Some(accounts) = &mut self.accounts {
+                        accounts.strict_modes = _strict;
+                    }
                 }
                 "shell" => {
                     self.shell = resolve_shell_command_or_path(&values.join(" "), base_dir)?;
+                    #[cfg(unix)]
+                    if let Some(accounts) = &mut self.accounts {
+                        accounts.shell = Some(self.shell.clone());
+                    }
                 }
                 "execmode" => {
                     self.exec_mode = ExecMode::parse(values[0])
@@ -515,6 +577,9 @@ impl AppConfig {
             }
         }
 
+        if !host_keys.is_empty() {
+            self.host_keys = host_keys;
+        }
         Ok(())
     }
 }

@@ -17,7 +17,7 @@ use narrowd::sshd;
 mod windows_service_runtime;
 
 #[derive(Clone, Debug, Parser)]
-#[command(name = "narrowd", version, about = "Single-user Rust SSH daemon")]
+#[command(name = "narrowd", version, about = "Rust SSH daemon")]
 struct Cli {
     /// Path to a narrowd config file.
     #[arg(short, long)]
@@ -50,6 +50,11 @@ struct Cli {
     #[arg(long, hide = true)]
     internal_executor: bool,
 
+    /// The user an internal executor becomes before it does anything (Unix only).
+    #[cfg(unix)]
+    #[arg(long, hide = true, requires = "internal_executor")]
+    internal_user: Option<String>,
+
     /// Internal pre-auth sandbox probe mode (Unix only).
     #[cfg(unix)]
     #[arg(long, hide = true)]
@@ -77,6 +82,12 @@ fn main() -> Result<()> {
                 log_file: cli.log_file.clone(),
             },
         );
+    }
+
+    // Before the runtime, while the process has one thread.
+    #[cfg(unix)]
+    if let Some(user) = &cli.internal_user {
+        executor::become_user(user)?;
     }
 
     let runtime = tokio::runtime::Builder::new_current_thread()

@@ -594,7 +594,7 @@ fn test_config(
 
     config.listen_address = "127.0.0.1".to_string();
     config.port = 0;
-    config.host_key = host_key;
+    config.host_keys = vec![host_key];
     config.authorized_keys_file = authorized_keys_file;
     config.auth_rejection_time = Duration::from_millis(10);
     config.keepalive_interval = Duration::from_secs(1);

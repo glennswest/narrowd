@@ -1,5 +1,7 @@
 #![forbid(unsafe_code)]
 
+#[cfg(unix)]
+mod accounts;
 mod admission;
 mod authorized_keys;
 pub mod executor;
