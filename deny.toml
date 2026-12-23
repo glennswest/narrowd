@@ -7,7 +7,9 @@ targets = [
 all-features = true
 
 [advisories]
-ignore = []
+ignore = [
+    { id = "RUSTSEC-2023-0071", reason = "only RSA signatures are verified, no RSA private key is used; glennswest/stormshell-admin#55" },
+]
 
 [licenses]
 allow = [
@@ -26,9 +28,6 @@ confidence-threshold = 0.8
 multiple-versions = "warn"
 wildcards = "deny"
 highlight = "all"
-deny = [
-    { crate = "rsa", reason = "RSA support is intentionally excluded; RUSTSEC-2023-0071 has no fixed release" },
-]
 skip = [
     { crate = "nix@0.28", reason = "portable-pty still requires this release line" },
 ]
@@ -37,4 +36,4 @@ skip = [
 unknown-registry = "deny"
 unknown-git = "deny"
 allow-registry = ["https://github.com/rust-lang/crates.io-index"]
-allow-git = []
+allow-git = ["https://github.com/glennswest/russh"]
