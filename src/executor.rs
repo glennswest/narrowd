@@ -68,6 +68,9 @@ const MAX_SESSION_MESSAGE_SIZE: usize = 1024 * 1024;
 /// Output chunks (of up to 8 KiB) held for a slow client. When they are used up
 /// the process blocks on its own output, as it would on a slow terminal.
 const OUTPUT_QUEUE_CHUNKS: usize = 16;
+/// Input waiting for a terminal whose program does not read. When it is full
+/// the relay stops reading, and the SSH window then stops the client.
+const INPUT_QUEUE_CHUNKS: usize = 16;
 
 fn encode_message<T: Serialize>(message: &T, context: &'static str) -> Result<Vec<u8>> {
     serde_json::to_vec(message).context(context)
@@ -1233,7 +1236,7 @@ where
     let (mut stream_read, mut stream_write) = tokio::io::split(stream);
     let (output_tx, mut output_rx) = mpsc::channel::<ProcessOutput>(OUTPUT_QUEUE_CHUNKS);
     let (exit_tx, mut exit_rx) = oneshot::channel::<u32>();
-    let (control_tx, control_rx) = std_mpsc::channel::<PtyControl>();
+    let (control_tx, control_rx) = mpsc::channel::<PtyControl>(INPUT_QUEUE_CHUNKS);
     let control_close_tx = control_tx.clone();
 
     thread::spawn(move || run_pty_reader(launch.reader, output_tx));
@@ -1290,7 +1293,11 @@ where
                     // Windows pseudocon output can stay open after the shell exits.
                     // Closing the PTY control side here lets the reader unwind so
                     // the SSH session can deliver exit-status/close promptly.
-                    let _ = control_close_tx.send(PtyControl::Close);
+                    // The queue can be full, and the exit status must not wait.
+                    let close_tx = control_close_tx.clone();
+                    tokio::spawn(async move {
+                        let _ = close_tx.send(PtyControl::Close).await;
+                    });
                     if let Some(task) = input_task.take() {
                         task.abort();
                         let _ = task.await;
@@ -1424,7 +1431,7 @@ where
 
 async fn handle_pty_service_input<R>(
     reader: &mut R,
-    control_tx: std_mpsc::Sender<PtyControl>,
+    control_tx: mpsc::Sender<PtyControl>,
 ) -> Result<()>
 where
     R: AsyncRead + Unpin,
@@ -1432,27 +1439,27 @@ where
     while let Some(message) = read_session_message(reader).await? {
         match message {
             ProcessInput::Data(data) => {
-                if control_tx.send(PtyControl::Write(data)).is_err() {
+                if control_tx.send(PtyControl::Write(data)).await.is_err() {
                     break;
                 }
             }
             ProcessInput::Signal(signal) => {
-                let _ = control_tx.send(PtyControl::Signal(signal));
+                let _ = control_tx.send(PtyControl::Signal(signal)).await;
             }
             ProcessInput::Resize(size) => {
-                let _ = control_tx.send(PtyControl::Resize(size.into()));
+                let _ = control_tx.send(PtyControl::Resize(size.into())).await;
             }
             ProcessInput::Eof => {
-                let _ = control_tx.send(PtyControl::Eof);
+                let _ = control_tx.send(PtyControl::Eof).await;
             }
             ProcessInput::Close => {
-                let _ = control_tx.send(PtyControl::Close);
+                let _ = control_tx.send(PtyControl::Close).await;
                 break;
             }
         }
     }
 
-    let _ = control_tx.send(PtyControl::Close);
+    let _ = control_tx.send(PtyControl::Close).await;
     Ok(())
 }
 
@@ -1689,7 +1696,7 @@ fn run_pty_reader(mut reader: Box<dyn Read + Send>, output_tx: mpsc::Sender<Proc
 }
 
 fn run_pty_control(
-    control_rx: std_mpsc::Receiver<PtyControl>,
+    mut control_rx: mpsc::Receiver<PtyControl>,
     master: Box<dyn MasterPty + Send>,
     writer: Box<dyn Write + Send>,
     mut killer: Box<dyn ChildKiller + Send + Sync>,
@@ -1697,7 +1704,7 @@ fn run_pty_control(
 ) {
     let mut writer = Some(writer);
 
-    while let Ok(message) = control_rx.recv() {
+    while let Some(message) = control_rx.blocking_recv() {
         match message {
             PtyControl::Write(data) => {
                 if let Some(writer) = writer.as_mut()
@@ -1920,7 +1927,10 @@ mod tests {
     #[cfg(unix)]
     use std::fs::File;
 
-    fn shell_process(command: &str, pty: Option<SerializablePtyRequest>) -> (ExecutorHello, ProcessRequest) {
+    fn shell_process(
+        command: &str,
+        pty: Option<SerializablePtyRequest>,
+    ) -> (ExecutorHello, ProcessRequest) {
         (
             ExecutorHello {
                 home_dir: PathBuf::from("/tmp"),
@@ -1938,7 +1948,10 @@ mod tests {
     async fn output_until_exit<R: AsyncRead + Unpin>(stream: &mut R) -> (String, u32) {
         let mut text = Vec::new();
         loop {
-            match read_session_message::<_, ProcessOutput>(stream).await.unwrap() {
+            match read_session_message::<_, ProcessOutput>(stream)
+                .await
+                .unwrap()
+            {
                 Some(ProcessOutput::Stdout(data) | ProcessOutput::Stderr(data)) => {
                     text.extend(data);
                 }
@@ -1995,7 +2008,10 @@ mod tests {
             .unwrap();
         tokio::time::sleep(std::time::Duration::from_secs(2)).await;
         let written = std::fs::metadata(&progress).map_or(0, |file| file.len());
-        assert!(written < 16, "{written} blocks were buffered for a stalled client");
+        assert!(
+            written < 16,
+            "{written} blocks were buffered for a stalled client"
+        );
 
         let (text, code) = output_until_exit(&mut client).await;
         assert_eq!((text.len(), code), (256 * 65536, 0));

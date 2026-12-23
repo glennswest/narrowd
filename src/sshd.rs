@@ -1674,7 +1674,9 @@ mod tests {
         assert!(is_user_key_algorithm_allowed(&ssh_key::Algorithm::Ecdsa {
             curve: ssh_key::EcdsaCurve::NistP256,
         }));
-        assert!(is_user_key_algorithm_allowed(&ssh_key::Algorithm::SkEcdsaSha2NistP256));
+        assert!(is_user_key_algorithm_allowed(
+            &ssh_key::Algorithm::SkEcdsaSha2NistP256
+        ));
         assert!(!is_user_key_algorithm_allowed(&ssh_key::Algorithm::Dsa));
         assert!(is_user_key_algorithm_allowed(&ssh_key::Algorithm::Rsa {
             hash: None
