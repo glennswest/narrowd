@@ -513,6 +513,8 @@ async fn keeps_last_known_good_authorized_keys_after_failed_reload() -> Result<(
         config.authorized_keys_reload_interval = Duration::from_millis(30);
         config.client_banner_timeout = Duration::from_millis(500);
         config.login_grace_time = Duration::from_secs(1);
+        // Five connections follow each other here; the default burst is four.
+        config.new_connections_burst_per_ip = 8;
     })?;
     let (addr, task) = spawn_server(config).await?;
 
