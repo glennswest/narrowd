@@ -1479,6 +1479,7 @@ fn is_user_key_algorithm_allowed(algorithm: &ssh_key::Algorithm) -> bool {
             | ssh_key::Algorithm::SkEd25519
             | ssh_key::Algorithm::Ecdsa { .. }
             | ssh_key::Algorithm::SkEcdsaSha2NistP256
+            | ssh_key::Algorithm::Rsa { .. }
     )
 }
 
@@ -1644,7 +1645,7 @@ mod tests {
         }));
         assert!(is_user_key_algorithm_allowed(&ssh_key::Algorithm::SkEcdsaSha2NistP256));
         assert!(!is_user_key_algorithm_allowed(&ssh_key::Algorithm::Dsa));
-        assert!(!is_user_key_algorithm_allowed(&ssh_key::Algorithm::Rsa {
+        assert!(is_user_key_algorithm_allowed(&ssh_key::Algorithm::Rsa {
             hash: None
         }));
     }
