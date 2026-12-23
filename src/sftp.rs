@@ -185,6 +185,39 @@ impl russh_sftp::server::Handler for LocalSftp {
         Ok(Attrs { id, attrs })
     }
 
+    #[cfg(unix)]
+    async fn setstat(
+        &mut self,
+        id: u32,
+        path: String,
+        attrs: FileAttributes,
+    ) -> Result<Status, Self::Error> {
+        set_path_attributes(&self.resolve_path(&path), &attrs).map_err(io_error_to_status)?;
+        Ok(Self::ok_status(id))
+    }
+
+    #[cfg(unix)]
+    async fn fsetstat(
+        &mut self,
+        id: u32,
+        handle: String,
+        attrs: FileAttributes,
+    ) -> Result<Status, Self::Error> {
+        match self
+            .handles
+            .get(&handle)
+            .ok_or_else(|| StatusCode::NoSuchFile.with_message("unknown SFTP handle"))?
+        {
+            HandleState::File { file } => {
+                let file = file.try_clone().await.map_err(io_error_to_status)?;
+                set_file_attributes(&file.into_std().await, &attrs)
+            }
+            HandleState::Dir { path, .. } => set_path_attributes(path, &attrs),
+        }
+        .map_err(io_error_to_status)?;
+        Ok(Self::ok_status(id))
+    }
+
     async fn opendir(&mut self, id: u32, path: String) -> Result<Handle, Self::Error> {
         let path = self.resolve_path(&path);
         let entries = Box::new(fs::read_dir(&path).await.map_err(io_error_to_status)?);
@@ -329,6 +362,64 @@ fn creation_mode(attrs: &FileAttributes, default: u32) -> u32 {
     attrs.permissions.map_or(default, |mode| mode & 0o7777)
 }
 
+/// The attributes in the order in which OpenSSH's sftp-server sets them.
+#[cfg(unix)]
+fn set_file_attributes(file: &std::fs::File, attrs: &FileAttributes) -> std::io::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    use std::time::{Duration, UNIX_EPOCH};
+
+    if let Some(size) = attrs.size {
+        file.set_len(size)?;
+    }
+    if let Some(mode) = attrs.permissions {
+        file.set_permissions(std::fs::Permissions::from_mode(mode & 0o7777))?;
+    }
+    if let (Some(atime), Some(mtime)) = (attrs.atime, attrs.mtime) {
+        let time = |seconds: u32| UNIX_EPOCH + Duration::from_secs(seconds.into());
+        file.set_times(
+            std::fs::FileTimes::new()
+                .set_accessed(time(atime))
+                .set_modified(time(mtime)),
+        )?;
+    }
+    if attrs.uid.is_some() || attrs.gid.is_some() {
+        std::os::unix::fs::fchown(file, attrs.uid, attrs.gid)?;
+    }
+    Ok(())
+}
+
+/// As `set_file_attributes`, without the need to open what the path names.
+#[cfg(unix)]
+fn set_path_attributes(path: &Path, attrs: &FileAttributes) -> std::io::Result<()> {
+    use nix::fcntl::AT_FDCWD;
+    use nix::sys::stat::{UtimensatFlags, utimensat};
+    use nix::sys::time::TimeSpec;
+    use std::os::unix::fs::PermissionsExt;
+
+    if let Some(size) = attrs.size {
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(path)?
+            .set_len(size)?;
+    }
+    if let Some(mode) = attrs.permissions {
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode & 0o7777))?;
+    }
+    if let (Some(atime), Some(mtime)) = (attrs.atime, attrs.mtime) {
+        utimensat(
+            AT_FDCWD,
+            path,
+            &TimeSpec::new(atime.into(), 0),
+            &TimeSpec::new(mtime.into(), 0),
+            UtimensatFlags::FollowSymlink,
+        )?;
+    }
+    if attrs.uid.is_some() || attrs.gid.is_some() {
+        std::os::unix::fs::chown(path, attrs.uid, attrs.gid)?;
+    }
+    Ok(())
+}
+
 /// SSH_FXP_RENAME fails when the new name exists (draft-ietf-secsh-filexfer-02
 /// section 6.5).
 fn rename_new(old: &Path, new: &Path) -> std::io::Result<()> {
@@ -397,6 +488,66 @@ mod tests {
 
         assert_eq!(data.data.len(), MAX_SFTP_READ_LEN as usize);
         assert!(data.data.iter().all(|byte| *byte == b'x'));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn attributes_are_set_by_path_and_by_handle() {
+        use std::os::unix::fs::MetadataExt;
+
+        let tempdir = TempDir::new().unwrap();
+        let mut sftp = LocalSftp::new(tempdir.path().to_path_buf());
+        let attrs = |mode, size, time| FileAttributes {
+            permissions: Some(mode),
+            size: Some(size),
+            atime: Some(time),
+            mtime: Some(time + 1),
+            ..FileAttributes::empty()
+        };
+        let path = tempdir.path().join("file");
+        std::fs::write(&path, "content").unwrap();
+        let state = || {
+            let found = std::fs::metadata(&path).unwrap();
+            (found.mode() & 0o7777, found.size(), found.atime(), found.mtime())
+        };
+        sftp.setstat(1, "file".to_string(), attrs(0o000, 4, 1_000))
+            .await
+            .unwrap();
+        assert_eq!(state(), (0o000, 4, 1_000, 1_001));
+        let mode_only = FileAttributes {
+            permissions: Some(0o100_640),
+            ..FileAttributes::empty()
+        };
+        // Its owner cannot open the file now.
+        sftp.setstat(2, "file".to_string(), mode_only)
+            .await
+            .unwrap();
+        assert_eq!(state(), (0o640, 4, 1_000, 1_001));
+
+        let handle = sftp
+            .open(
+                3,
+                "file".to_string(),
+                OpenFlags::WRITE,
+                FileAttributes::empty(),
+            )
+            .await
+            .unwrap()
+            .handle;
+        sftp.fsetstat(4, handle, attrs(0o600, 2, 2_000))
+            .await
+            .unwrap();
+        assert_eq!(state(), (0o600, 2, 2_000, 2_001));
+        assert!(
+            sftp.fsetstat(5, "h99".to_string(), attrs(0o600, 0, 0))
+                .await
+                .is_err()
+        );
+        assert!(
+            sftp.setstat(6, "absent".to_string(), attrs(0o600, 0, 0))
+                .await
+                .is_err()
+        );
     }
 
     #[cfg(unix)]

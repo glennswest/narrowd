@@ -1174,7 +1174,7 @@ async fn launch_exec(state: Arc<AppState>, pending: PendingChannel, command: Str
 async fn launch_sftp(state: Arc<AppState>, pending: PendingChannel) -> Result<()> {
     let stream = state.executor.start_sftp().await?;
     tokio::spawn(async move {
-        if let Err(err) = proxy_stream(pending.channel.into_stream(), stream).await {
+        if let Err(err) = bridge_sftp_channel(pending.channel, stream).await {
             debug!("sftp proxy ended: {err:#}");
         }
     });
@@ -1202,6 +1202,32 @@ async fn launch_process(
         }
     });
     Ok(())
+}
+
+/// scp and sftp take a session without an exit status for a failed one.
+async fn bridge_sftp_channel(channel: Channel<Msg>, stream: ServiceStream) -> Result<()> {
+    let (mut chan_read, chan_write) = channel.split();
+    let (mut stream_read, mut stream_write) = tokio::io::split(stream);
+    let result = {
+        let mut from_client = chan_read.make_reader();
+        let mut to_client = chan_write.make_writer();
+        let input = async {
+            let copied = tokio::io::copy(&mut from_client, &mut stream_write).await;
+            // The SFTP server ends at the end of its input.
+            let _ = stream_write.shutdown().await;
+            copied
+        };
+        let output = tokio::io::copy(&mut stream_read, &mut to_client);
+        tokio::pin!(input, output);
+        tokio::select! {
+            result = &mut output => result,
+            _ = &mut input => output.await,
+        }
+    };
+    let _ = chan_write.exit_status(u32::from(result.is_err())).await;
+    let _ = chan_write.eof().await;
+    let _ = chan_write.close().await;
+    result.map(|_| ()).map_err(Into::into)
 }
 
 async fn bridge_process_channel(channel: Channel<Msg>, stream: ServiceStream) -> Result<()> {
@@ -1409,7 +1435,9 @@ fn build_ssh_config(state: &AppState) -> server::Config {
     server::Config {
         methods: MethodSet::from(&[MethodKind::PublicKey][..]),
         auth_rejection_time: state.config.auth_rejection_time,
-        auth_rejection_time_initial: Some(state.config.auth_rejection_time),
+        // Every client asks with "none" first to learn the methods. The answer
+        // is the same for every name, so a delay protects nothing.
+        auth_rejection_time_initial: Some(Duration::ZERO),
         keys: vec![state.host_key.clone()],
         preferred: public_exposure_preferred(),
         max_auth_attempts: state.config.max_auth_attempts,
@@ -1777,7 +1805,7 @@ mod tests {
         );
         assert_eq!(
             ssh_config.auth_rejection_time_initial,
-            Some(std::time::Duration::from_secs(4))
+            Some(std::time::Duration::ZERO)
         );
         assert_eq!(ssh_config.max_auth_attempts, 7);
         assert_eq!(
