@@ -406,6 +406,9 @@ struct ExecutorClientInner {
     next_request_id: AtomicU64,
     next_forward_token: AtomicU64,
     child: Mutex<Option<Child>>,
+    /// Ends the task that reads for an adopted executor, and with it the last
+    /// copy of the control socket.
+    _in_use: Option<oneshot::Sender<()>>,
 }
 
 #[cfg(unix)]
@@ -479,6 +482,7 @@ impl ExecutorClient {
             next_request_id: AtomicU64::new(1),
             next_forward_token: AtomicU64::new(1),
             child: Mutex::new(Some(child)),
+            _in_use: None,
         });
 
         let thread_inner = Arc::clone(&inner);
@@ -593,6 +597,7 @@ impl ExecutorClient {
             anyhow::bail!("the login's executor did not start");
         }
         let (event_tx, mut event_rx) = mpsc::unbounded_channel::<RemoteForwardEvent>();
+        let (in_use, mut unused) = oneshot::channel();
         let inner = Arc::new(ExecutorClientInner {
             writer: Mutex::new(ControlWriter { fd: control }),
             pending: Mutex::new(HashMap::new()),
@@ -600,11 +605,15 @@ impl ExecutorClient {
             next_request_id: AtomicU64::new(1),
             next_forward_token: AtomicU64::new(1),
             child: Mutex::new(None),
+            _in_use: Some(in_use),
         });
         let client = Arc::downgrade(&inner);
         tokio::spawn(async move {
             loop {
-                let packet = recv_when_ready(&mut reader).await;
+                let packet = tokio::select! {
+                    packet = recv_when_ready(&mut reader) => packet,
+                    _ = &mut unused => break,
+                };
                 let Some(client) = client.upgrade() else {
                     break;
                 };
@@ -656,6 +665,7 @@ impl ExecutorClient {
                 next_request_id: AtomicU64::new(1),
                 next_forward_token: AtomicU64::new(1),
                 child: Mutex::new(None),
+                _in_use: None,
             }),
         })
     }
@@ -2615,6 +2625,35 @@ mod windows_tests {
                 .any(|message| matches!(message, ProcessOutput::ExitStatus(0))),
             "expected PTY process to report exit status 0, got {outputs:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn an_adopted_executor_ends_with_its_last_client() {
+        let (control, executor) = socketpair(
+            AddressFamily::Unix,
+            SockType::SeqPacket,
+            None,
+            SockFlag::empty(),
+        )
+        .unwrap();
+        let mut writer = ControlWriter {
+            fd: executor.try_clone().unwrap(),
+        };
+        writer.send(&ExecutorResponse::HelloAck, None).unwrap();
+        let client = ExecutorClient::adopt(control).await.unwrap();
+        let second = client.clone();
+        drop(client);
+        let read = |flags| {
+            rustix::net::recv(&executor, &mut [0_u8; 8][..], flags).map(|(_, length)| length)
+        };
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(
+            read(RecvFlags::DONTWAIT).unwrap_err(),
+            rustix::io::Errno::AGAIN
+        );
+        drop(second);
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(read(RecvFlags::DONTWAIT), Ok(0));
     }
 
     #[tokio::test]
