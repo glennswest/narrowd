@@ -19,5 +19,28 @@ Only a reviewed merge brings upstream code in:
 
 ## Where the policy differs from upstream's
 
-- RSA user keys are accepted, with SHA-2 signatures only, so the `rsa` crate is in the build. It is affected by RUSTSEC-2023-0071, a timing attack on private-key operations. The daemon only verifies RSA signatures, and its own host key is Ed25519. The update is tracked in [stormshell-admin#55](https://github.com/glennswest/stormshell-admin/issues/55).
+- RSA user keys are accepted, with SHA-2 signatures only, so the `rsa` crate is in the build. It is affected by RUSTSEC-2023-0071, a timing attack on private-key operations. The daemon only verifies RSA signatures: an RSA host key is left out, with a line in the log. The update is tracked in [stormshell-admin#55](https://github.com/glennswest/stormshell-admin/issues/55).
+- Started as root, the daemon serves every local user, as described below. Upstream's packaged launcher refuses to run as root.
 - The upstream workflows in `.github` do not run for this branch.
+
+## Logins of local users
+
+A daemon that runs as root lets each user of `/etc/passwd` log in, as OpenSSH does. Started by another user, it serves that user alone, as upstream does.
+
+| Setting | Default for root | Difference from OpenSSH |
+|---|---|---|
+| `HostKey` | `/etc/ssh/ssh_host_{ed25519,ecdsa,rsa}_key`, those that exist | An RSA key is not used. If there is no key, an Ed25519 key is made |
+| `AuthorizedKeysFile` | `.ssh/authorized_keys .ssh/authorized_keys2` | A line with options in front of the key is not used. `%h`, `%u` and `%%` are known |
+| `StrictModes` | `yes` | |
+| `AllowUsers` | everybody | Names only; a pattern is an error |
+| `Shell` | the user's own | |
+
+A user with an expired account, or whose shell is `nologin` or `false`, is refused, and while `/etc/nologin` exists only root can log in. A locked password does not matter. The reason for a refusal is logged and never sent. PAM is not used, so its limits, its session setup and accounts from outside `/etc/passwd` do not exist here.
+
+Three kinds of process do this (`src/accounts.rs`, `src/executor.rs`):
+
+1. The one that talks to the network. Before it accepts a connection it gives up opening files and starting programs.
+2. A helper as root that reads accounts and key files. It decides about each key, and for a login it starts the third.
+3. One helper for each login. It becomes the user before it does anything else, runs the user's programs, SFTP and forwarding, and ends with the connection.
+
+**Known limit:** the first process verifies the client's signature and tells the second who has logged in. Someone who takes over the first process can therefore ask for a login as any user. The sandbox makes that harder and does not prevent it. OpenSSH's monitor verifies the signature itself.

@@ -957,7 +957,7 @@ impl ExecutorState {
         let program = if running.exists() || running.is_symlink() {
             running
         } else {
-            executor_program(None)?
+            executor_program(None)?.into()
         };
         let mut child = Command::new(program)
             .arg("--internal-executor")
