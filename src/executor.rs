@@ -951,7 +951,15 @@ impl ExecutorState {
         } else {
             "/usr/local/bin:/usr/bin:/bin:/usr/local/sbin:/usr/sbin:/sbin"
         };
-        let mut child = Command::new(executor_program(None)?)
+        // The running program, even when an upgrade has replaced its file: a newer
+        // one may speak another control protocol.
+        let running = PathBuf::from("/proc/self/exe");
+        let program = if running.exists() || running.is_symlink() {
+            running
+        } else {
+            executor_program(None)?
+        };
+        let mut child = Command::new(program)
             .arg("--internal-executor")
             .arg("--internal-user")
             .arg(&account.name)
