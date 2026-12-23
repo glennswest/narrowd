@@ -269,6 +269,15 @@ mod linux {
             libc::SYS_statx,
             libc::SYS_write,
             libc::SYS_writev,
+            // musl opens and stats files with the older calls. They reach no
+            // more than openat and newfstatat, and Landlock covers both.
+            #[cfg(target_arch = "x86_64")]
+            libc::SYS_open,
+            #[cfg(target_arch = "x86_64")]
+            libc::SYS_stat,
+            #[cfg(target_arch = "x86_64")]
+            libc::SYS_lstat,
+            libc::SYS_fstat,
         ]
     }
 
