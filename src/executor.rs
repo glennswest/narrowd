@@ -25,6 +25,8 @@ use log::warn;
 
 #[cfg(unix)]
 use nix::fcntl::{FcntlArg, FdFlag, fcntl};
+#[cfg(target_os = "linux")]
+use nix::fcntl::OFlag;
 #[cfg(unix)]
 use nix::sys::signal::{Signal, kill, killpg};
 #[cfg(unix)]
@@ -1239,8 +1241,10 @@ where
     let (control_tx, control_rx) = mpsc::channel::<PtyControl>(INPUT_QUEUE_CHUNKS);
     let control_close_tx = control_tx.clone();
 
+    #[cfg(target_os = "linux")]
+    let terminal = launch.master.tty_name();
     thread::spawn(move || run_pty_reader(launch.reader, output_tx));
-    thread::spawn(move || {
+    let control = thread::spawn(move || {
         run_pty_control(
             control_rx,
             launch.master,
@@ -1314,9 +1318,51 @@ where
             task.abort();
             let _ = task.await;
         }
+        #[cfg(target_os = "linux")]
+        if let Some(terminal) = terminal
+            && output_closed
+            && child_exit.is_some()
+        {
+            release_pty_input(&terminal, control).await;
+        }
+        #[cfg(not(target_os = "linux"))]
+        drop(control);
     });
 
     Ok(())
+}
+
+/// End the control thread of a terminal that no program has open. Its write to
+/// a full terminal does not return on Linux, and would keep the thread and the
+/// terminal. The thread returns the master, so the name is not used again before
+/// the handle is dropped.
+#[cfg(target_os = "linux")]
+async fn release_pty_input(
+    terminal: &std::path::Path,
+    control: thread::JoinHandle<Box<dyn MasterPty + Send>>,
+) {
+    use std::os::unix::fs::OpenOptionsExt;
+
+    // Input still queued is limited, and each flush lets more of it through.
+    for _ in 0..500 {
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        if control.is_finished() {
+            return;
+        }
+        let flushed = std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags((OFlag::O_NOCTTY | OFlag::O_NONBLOCK).bits())
+            .open(terminal)
+            .and_then(|terminal| {
+                rustix::termios::tcflush(&terminal, rustix::termios::QueueSelector::IFlush)
+                    .map_err(Into::into)
+            });
+        if let Err(err) = flushed {
+            warn!("failed to flush {}: {err}", terminal.display());
+            return;
+        }
+    }
+    warn!("input of {} is still blocked", terminal.display());
 }
 
 async fn start_piped_process_service<S>(
@@ -1701,7 +1747,7 @@ fn run_pty_control(
     writer: Box<dyn Write + Send>,
     mut killer: Box<dyn ChildKiller + Send + Sync>,
     process_group: Option<i32>,
-) {
+) -> Box<dyn MasterPty + Send> {
     let mut writer = Some(writer);
 
     while let Some(message) = control_rx.blocking_recv() {
@@ -1734,6 +1780,7 @@ fn run_pty_control(
             }
         }
     }
+    master
 }
 
 async fn proxy_byte_streams<A, B>(mut left: A, mut right: B) -> Result<()>
@@ -1961,6 +2008,46 @@ mod tests {
                 None => panic!("stream ended without an exit status"),
             }
         }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn blocked_terminal_input_ends_with_the_program() {
+        let pty = SerializablePtyRequest {
+            term: "xterm".to_string(),
+            size: SerializablePtySize {
+                rows: 24,
+                cols: 80,
+                pixel_width: 0,
+                pixel_height: 0,
+            },
+            // No echo, no line editing.
+            modes: vec![(53, 0), (51, 0)],
+        };
+        let (hello, request) = shell_process("tty; sleep 1; exit 5", Some(pty));
+        let (client, service) = tokio::io::duplex(MAX_SESSION_MESSAGE_SIZE);
+        let (mut from_program, mut to_program) = tokio::io::split(client);
+        start_pty_process_service(hello, request, service)
+            .await
+            .unwrap();
+        let input = tokio::spawn(async move {
+            let message = ProcessInput::Data(vec![0; 32 * 1024]);
+            while send_session_message(&mut to_program, &message).await.is_ok() {}
+        });
+
+        let (text, code) = output_until_exit(&mut from_program).await;
+        assert_eq!(code, 5);
+        let terminal = PathBuf::from(text.trim());
+        assert!(terminal.starts_with("/dev/pts"), "{text:?}");
+        // The name goes when the last descriptor of the master is closed.
+        for _ in 0..100 {
+            if !terminal.exists() {
+                input.abort();
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        panic!("{} is still open", terminal.display());
     }
 
     #[cfg(target_os = "linux")]
