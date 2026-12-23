@@ -36,4 +36,4 @@ skip = [
 unknown-registry = "deny"
 unknown-git = "deny"
 allow-registry = ["https://github.com/rust-lang/crates.io-index"]
-allow-git = ["https://github.com/glennswest/russh"]
+allow-git = ["https://github.com/glennswest/russh", "https://github.com/glennswest/russh-sftp"]

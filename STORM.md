@@ -4,16 +4,16 @@
 
 `main` and the other branches are upstream's and are not built.
 
-## The SSH library
+## The SSH and SFTP libraries
 
-`Cargo.toml` names one commit of the `storm` branch of [glennswest/russh](https://github.com/glennswest/russh). `russh`, `russh-cryptovec`, `russh-util` and `pageant` come from there, never from crates.io.
+`Cargo.toml` names one commit each of the `storm` branches of [glennswest/russh](https://github.com/glennswest/russh) and [glennswest/russh-sftp](https://github.com/glennswest/russh-sftp). `russh`, `russh-cryptovec`, `russh-util`, `pageant` and `russh-sftp` come from there, never from crates.io.
 
 ## Taking an upstream change
 
 Only a reviewed merge brings upstream code in:
 
 1. Fetch the upstream commit or tag, and read the whole diff from the last upstream commit taken. Read authentication, the pre-login sandbox, admission limits, key files and program execution line by line, and each new or changed dependency in `Cargo.lock`.
-2. Merge it with `git merge --no-ff`. Never fast-forward, rebase or force-push `storm`. Keep the `russh` line on our fork.
+2. Merge it with `git merge --no-ff`. Never fast-forward, rebase or force-push `storm`. Keep the `russh` and `russh-sftp` lines on our forks.
 3. In the merge message, name the upstream commits taken and what was checked.
 4. Run `cargo test --locked`, then point stormshell-admin's `deploy/build-narrowd.sh` at the merge commit. Its build has to pass, with `test/narrowd.py`, before the merge is used.
 
