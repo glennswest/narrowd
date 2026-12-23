@@ -508,7 +508,12 @@ mod tests {
         std::fs::write(&path, "content").unwrap();
         let state = || {
             let found = std::fs::metadata(&path).unwrap();
-            (found.mode() & 0o7777, found.size(), found.atime(), found.mtime())
+            (
+                found.mode() & 0o7777,
+                found.size(),
+                found.atime(),
+                found.mtime(),
+            )
         };
         sftp.setstat(1, "file".to_string(), attrs(0o000, 4, 1_000))
             .await
@@ -620,10 +625,7 @@ mod tests {
         std::os::unix::fs::symlink("real/inner", root.join("alias")).unwrap();
         let attrs = sftp.stat(2, "alias/../file".to_string()).await.unwrap();
         assert_eq!(attrs.attrs.size, Some(4));
-        let name = sftp
-            .realpath(3, "alias/../new".to_string())
-            .await
-            .unwrap();
+        let name = sftp.realpath(3, "alias/../new".to_string()).await.unwrap();
         let expected = std::fs::canonicalize(root).unwrap().join("real/new");
         assert_eq!(name.files[0].filename, expected.to_string_lossy());
     }

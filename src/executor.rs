@@ -23,10 +23,10 @@ use log::debug;
 #[cfg(unix)]
 use log::warn;
 
-#[cfg(unix)]
-use nix::fcntl::{FcntlArg, FdFlag, fcntl};
 #[cfg(target_os = "linux")]
 use nix::fcntl::OFlag;
+#[cfg(unix)]
+use nix::fcntl::{FcntlArg, FdFlag, fcntl};
 #[cfg(unix)]
 use nix::sys::signal::{Signal, kill, killpg};
 #[cfg(unix)]
@@ -2032,7 +2032,10 @@ mod tests {
             .unwrap();
         let input = tokio::spawn(async move {
             let message = ProcessInput::Data(vec![0; 32 * 1024]);
-            while send_session_message(&mut to_program, &message).await.is_ok() {}
+            while send_session_message(&mut to_program, &message)
+                .await
+                .is_ok()
+            {}
         });
 
         let (text, code) = output_until_exit(&mut from_program).await;
@@ -2140,8 +2143,10 @@ mod tests {
 
         drop(first);
         drop(second);
-        first_peer.set_nonblocking(true).unwrap();
-        second_peer.set_nonblocking(true).unwrap();
+        // A program that another test starts holds them until its exec.
+        let limit = Some(std::time::Duration::from_secs(10));
+        first_peer.set_read_timeout(limit).unwrap();
+        second_peer.set_read_timeout(limit).unwrap();
         let mut byte = [0_u8; 1];
         assert_eq!(
             first_peer.read(&mut byte).unwrap(),

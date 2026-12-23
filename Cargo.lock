@@ -1343,7 +1343,7 @@ dependencies = [
 [[package]]
 name = "pageant"
 version = "0.2.4"
-source = "git+https://github.com/glennswest/russh?rev=f380ffb2c44e1b84445477093620850c457ce745#f380ffb2c44e1b84445477093620850c457ce745"
+source = "git+https://github.com/glennswest/russh?rev=f222e4e41ff8b1c3f89a87d245d9e4c8230089c2#f222e4e41ff8b1c3f89a87d245d9e4c8230089c2"
 dependencies = [
  "base16ct",
  "byteorder",
@@ -1676,7 +1676,7 @@ dependencies = [
 [[package]]
 name = "russh"
 version = "0.64.1"
-source = "git+https://github.com/glennswest/russh?rev=f380ffb2c44e1b84445477093620850c457ce745#f380ffb2c44e1b84445477093620850c457ce745"
+source = "git+https://github.com/glennswest/russh?rev=f222e4e41ff8b1c3f89a87d245d9e4c8230089c2#f222e4e41ff8b1c3f89a87d245d9e4c8230089c2"
 dependencies = [
  "aes",
  "bitflags 2.13.1",
@@ -1745,7 +1745,7 @@ dependencies = [
 [[package]]
 name = "russh-cryptovec"
 version = "0.62.0"
-source = "git+https://github.com/glennswest/russh?rev=f380ffb2c44e1b84445477093620850c457ce745#f380ffb2c44e1b84445477093620850c457ce745"
+source = "git+https://github.com/glennswest/russh?rev=f222e4e41ff8b1c3f89a87d245d9e4c8230089c2#f222e4e41ff8b1c3f89a87d245d9e4c8230089c2"
 dependencies = [
  "log",
  "nix 0.31.3",
@@ -1775,7 +1775,7 @@ dependencies = [
 [[package]]
 name = "russh-util"
 version = "0.52.0"
-source = "git+https://github.com/glennswest/russh?rev=f380ffb2c44e1b84445477093620850c457ce745#f380ffb2c44e1b84445477093620850c457ce745"
+source = "git+https://github.com/glennswest/russh?rev=f222e4e41ff8b1c3f89a87d245d9e4c8230089c2#f222e4e41ff8b1c3f89a87d245d9e4c8230089c2"
 dependencies = [
  "chrono",
  "tokio",
