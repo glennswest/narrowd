@@ -364,13 +364,19 @@ impl AppConfig {
                 }
                 "allowusers" => {
                     // A pattern that is not understood must not let anybody in.
-                    if let Some(user) = values.iter().find(|user| user.contains(['*', '?', '!', '@']))
+                    if let Some(user) = values
+                        .iter()
+                        .find(|user| user.contains(['*', '?', '!', '@']))
                     {
-                        bail!("AllowUsers takes names and no pattern such as {user} on line {line_number}");
+                        bail!(
+                            "AllowUsers takes names and no pattern such as {user} on line {line_number}"
+                        );
                     }
                     #[cfg(unix)]
                     if let Some(accounts) = &mut self.accounts {
-                        accounts.allow_users.extend(values.iter().map(ToString::to_string));
+                        accounts
+                            .allow_users
+                            .extend(values.iter().map(ToString::to_string));
                     }
                 }
                 "strictmodes" => {

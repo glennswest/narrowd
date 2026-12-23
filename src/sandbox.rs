@@ -106,7 +106,10 @@ mod linux {
         let root = authorized_keys_file
             .map(|file| {
                 nearest_existing_directory(file).with_context(|| {
-                    format!("failed to find an existing directory for {}", file.display())
+                    format!(
+                        "failed to find an existing directory for {}",
+                        file.display()
+                    )
                 })
             })
             .transpose()?;

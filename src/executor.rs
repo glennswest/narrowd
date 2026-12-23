@@ -340,7 +340,9 @@ pub async fn run_from_control_stdin() -> Result<()> {
                 user,
                 key,
             } => {
-                let result = state.accounts().and_then(|policy| policy.check_key(&user, &key));
+                let result = state
+                    .accounts()
+                    .and_then(|policy| policy.check_key(&user, &key));
                 state.send_request_result(request_id, result.map(|_| ResponseDetail::Empty))?;
             }
             ExecutorRequest::OpenLogin { request_id, user } => match state.open_login(&user) {
@@ -540,7 +542,9 @@ impl ExecutorClient {
         match self.inner.request(request, None).await? {
             ExecutorResponse::RequestOk { .. } => Ok(None),
             ExecutorResponse::RequestErr { message, .. } => Ok(Some(message)),
-            other => Err(anyhow!("unexpected executor response to key check: {other:?}")),
+            other => Err(anyhow!(
+                "unexpected executor response to key check: {other:?}"
+            )),
         }
     }
 
@@ -576,6 +580,9 @@ impl ExecutorClient {
     async fn adopt(control: OwnedFd) -> Result<Self> {
         let read_fd = rustix::io::fcntl_dupfd_cloexec(&control, 0)
             .context("failed to duplicate the login's control socket")?;
+        // Its replacement is unsafe, for types that do not own the descriptor they
+        // name. `ControlReader` owns its one for as long as it exists.
+        #[allow(deprecated)]
         let mut reader = tokio::io::unix::AsyncFd::with_interest(
             ControlReader { fd: read_fd },
             tokio::io::Interest::READABLE,
@@ -602,8 +609,11 @@ impl ExecutorClient {
                     break;
                 };
                 match packet {
-                    Ok(packet) if client.accept(packet, &event_tx) => {}
-                    Ok(_) => break,
+                    Ok(packet) => {
+                        if !client.accept(packet, &event_tx) {
+                            break;
+                        }
+                    }
                     Err(err) => {
                         debug!("control channel of a login closed: {err:#}");
                         client.fail_pending();

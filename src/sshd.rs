@@ -974,7 +974,10 @@ impl server::Handler for ClientHandler {
             return Ok(());
         };
 
-        match self.login()?.executor.connect_tcp(host_to_connect.to_string(), port)
+        match self
+            .login()?
+            .executor
+            .connect_tcp(host_to_connect.to_string(), port)
             .await
         {
             Ok(stream) => {
@@ -1174,7 +1177,10 @@ impl server::Handler for ClientHandler {
             return Ok(false);
         }
 
-        match self.login()?.executor.start_remote_forward(
+        match self
+            .login()?
+            .executor
+            .start_remote_forward(
                 session.handle(),
                 connected_address.clone(),
                 bind_host.to_string(),
@@ -1221,7 +1227,9 @@ impl server::Handler for ClientHandler {
         };
 
         if let Some(remote_forward) = self.remote_forwards.remove(&key) {
-            self.login()?.executor.cancel_remote_forward(remote_forward.token)
+            self.login()?
+                .executor
+                .cancel_remote_forward(remote_forward.token)
                 .await?;
             info!("cancelled remote forward {}:{}", address, port);
             Ok(true)
@@ -1449,7 +1457,10 @@ fn load_host_keys(paths: &[PathBuf]) -> Result<Vec<PrivateKey>> {
             }
             // One key for each algorithm can be offered.
             Ok(key) if keys.iter().any(|own| own.algorithm() == key.algorithm()) => {
-                warn!("host key {} is not used: a second one of its kind", path.display());
+                warn!(
+                    "host key {} is not used: a second one of its kind",
+                    path.display()
+                );
             }
             Ok(key) => keys.push(key),
             Err(err) => {

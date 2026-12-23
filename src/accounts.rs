@@ -231,8 +231,10 @@ mod tests {
     use super::*;
     use tempfile::TempDir;
 
-    const KEY: &str = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAILM+rvN+ot98qgEN796jTiQfZfG1KaT0PtFDJ/XFSqti";
-    const OTHER: &str = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIKkBZe9F+Q52g8f+k38RXvJY8A8+P9MNm+8cTxS55U8W";
+    const KEY: &str =
+        "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAILM+rvN+ot98qgEN796jTiQfZfG1KaT0PtFDJ/XFSqti";
+    const OTHER: &str =
+        "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIKkBZe9F+Q52g8f+k38RXvJY8A8+P9MNm+8cTxS55U8W";
 
     fn blob(line: &str) -> Vec<u8> {
         russh::keys::ssh_key::PublicKey::from_openssh(line)
@@ -300,8 +302,11 @@ mod tests {
         fs::create_dir_all(&ssh).unwrap();
         fs::write(&keys, KEY).unwrap();
         let admin = account(&home);
-        for (path, good, bad) in [(&keys, 0o600, 0o620), (&ssh, 0o700, 0o770), (&home, 0o755, 0o777)]
-        {
+        for (path, good, bad) in [
+            (&keys, 0o600, 0o620),
+            (&ssh, 0o700, 0o770),
+            (&home, 0o755, 0o777),
+        ] {
             for path in [&keys, &ssh, &home] {
                 mode(path, 0o700);
             }
@@ -322,7 +327,12 @@ mod tests {
         let admin = account(root.path());
         let path = root.path().join("keys");
         assert!(policy().read_keys(&path, &admin).unwrap().is_none());
-        assert!(policy().read_keys(&path.join("x"), &admin).unwrap().is_none());
+        assert!(
+            policy()
+                .read_keys(&path.join("x"), &admin)
+                .unwrap()
+                .is_none()
+        );
         nix::unistd::mkfifo(&path, nix::sys::stat::Mode::S_IRUSR).unwrap();
         assert!(policy().read_keys(&path, &admin).is_err());
         fs::remove_file(&path).unwrap();
@@ -333,7 +343,8 @@ mod tests {
 
     #[test]
     fn reads_the_expiry_of_the_named_account() {
-        let shadow = "root:*:19000:0:99999:7:::\nadmin:!:19000:0:99999:7::20000:\nother:!::::::1:\n";
+        let shadow =
+            "root:*:19000:0:99999:7:::\nadmin:!:19000:0:99999:7::20000:\nother:!::::::1:\n";
         assert!(!expired(shadow, "root", 30_000));
         assert!(!expired(shadow, "admin", 20_000));
         assert!(expired(shadow, "admin", 20_001));
