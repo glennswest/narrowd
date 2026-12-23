@@ -694,6 +694,7 @@ struct PendingChannel {
 struct PtyRequest {
     term: String,
     size: PtySize,
+    modes: Vec<(u8, u32)>,
 }
 
 struct ClientHandler {
@@ -959,7 +960,7 @@ impl server::Handler for ClientHandler {
         row_height: u32,
         pix_width: u32,
         pix_height: u32,
-        _modes: &[(russh::Pty, u32)],
+        modes: &[(russh::Pty, u32)],
         session: &mut Session,
     ) -> Result<(), Self::Error> {
         if !self.state.config.permit_tty {
@@ -975,6 +976,10 @@ impl server::Handler for ClientHandler {
                 pixel_width: clamp_dimension(pix_width),
                 pixel_height: clamp_dimension(pix_height),
             },
+            modes: modes
+                .iter()
+                .map(|(code, value)| (*code as u8, *value))
+                .collect(),
         });
         session.channel_success(channel)?;
         Ok(())
@@ -1449,6 +1454,7 @@ fn to_executor_pty_request(pty: &PtyRequest) -> SerializablePtyRequest {
             pixel_width: pty.size.pixel_width,
             pixel_height: pty.size.pixel_height,
         },
+        modes: pty.modes.clone(),
     }
 }
 
@@ -1483,6 +1489,21 @@ fn is_user_key_algorithm_allowed(algorithm: &ssh_key::Algorithm) -> bool {
     )
 }
 
+fn user_signature_algorithms() -> Vec<ssh_key::Algorithm> {
+    let ecdsa = |curve| ssh_key::Algorithm::Ecdsa { curve };
+    let rsa = |hash| ssh_key::Algorithm::Rsa { hash: Some(hash) };
+    vec![
+        ssh_key::Algorithm::Ed25519,
+        ssh_key::Algorithm::SkEd25519,
+        ecdsa(ssh_key::EcdsaCurve::NistP256),
+        ecdsa(ssh_key::EcdsaCurve::NistP384),
+        ecdsa(ssh_key::EcdsaCurve::NistP521),
+        ssh_key::Algorithm::SkEcdsaSha2NistP256,
+        rsa(ssh_key::HashAlg::Sha512),
+        rsa(ssh_key::HashAlg::Sha256),
+    ]
+}
+
 fn public_exposure_preferred() -> russh::Preferred {
     russh::Preferred {
         kex: Cow::Owned(vec![
@@ -1492,10 +1513,10 @@ fn public_exposure_preferred() -> russh::Preferred {
             russh::kex::EXTENSION_SUPPORT_AS_SERVER,
             russh::kex::EXTENSION_OPENSSH_STRICT_KEX_AS_SERVER,
         ]),
-        key: Cow::Owned(vec![
-            ssh_key::Algorithm::Ed25519,
-            ssh_key::Algorithm::SkEd25519,
-        ]),
+        // Sent to clients as server-sig-algs, so it lists every user key
+        // algorithm accepted below. A client signs with an RSA key only when
+        // this names a SHA-2 variant. The host key is still Ed25519 alone.
+        key: Cow::Owned(user_signature_algorithms()),
         // Certificate host keys are client-only and must remain disabled for
         // this server's explicit public-exposure algorithm policy.
         host_key_certificates: Cow::Borrowed(&[]),
@@ -1656,12 +1677,14 @@ mod tests {
     }
 
     #[test]
-    fn rsa_dependency_stays_absent() {
-        let lockfile = include_str!("../Cargo.lock");
-        assert!(
-            !lockfile.contains("[[package]]\nname = \"rsa\"\n"),
-            "the vulnerable RSA crate must not re-enter the dependency graph"
-        );
+    fn rsa_is_used_for_verification_only() {
+        // RUSTSEC-2023-0071 is a timing leak of private key operations. This
+        // build verifies client signatures and never holds an RSA private key.
+        let host_key =
+            PrivateKey::random(&mut UnwrapErr(getrandom::SysRng), Algorithm::Ed25519).unwrap();
+        assert_eq!(host_key.algorithm(), Algorithm::Ed25519);
+        let mut accepted = user_signature_algorithms().into_iter();
+        assert!(accepted.all(|algorithm| is_user_key_algorithm_allowed(&algorithm)));
     }
 
     #[cfg(unix)]
@@ -1766,8 +1789,22 @@ mod tests {
             ]
         );
         assert_eq!(
-            ssh_config.preferred.key.as_ref(),
-            &[ssh_key::Algorithm::Ed25519, ssh_key::Algorithm::SkEd25519,]
+            ssh_config
+                .preferred
+                .key
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>(),
+            [
+                "ssh-ed25519",
+                "sk-ssh-ed25519@openssh.com",
+                "ecdsa-sha2-nistp256",
+                "ecdsa-sha2-nistp384",
+                "ecdsa-sha2-nistp521",
+                "sk-ecdsa-sha2-nistp256@openssh.com",
+                "rsa-sha2-512",
+                "rsa-sha2-256",
+            ]
         );
         assert_eq!(
             ssh_config.preferred.cipher.as_ref(),

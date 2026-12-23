@@ -65,6 +65,10 @@ pub type ServiceStream = tokio::io::DuplexStream;
 const MAX_CONTROL_MESSAGE_SIZE: usize = 64 * 1024;
 const MAX_SESSION_MESSAGE_SIZE: usize = 1024 * 1024;
 
+/// Output chunks (of up to 8 KiB) held for a slow client. When they are used up
+/// the process blocks on its own output, as it would on a slow terminal.
+const OUTPUT_QUEUE_CHUNKS: usize = 16;
+
 fn encode_message<T: Serialize>(message: &T, context: &'static str) -> Result<Vec<u8>> {
     serde_json::to_vec(message).context(context)
 }
@@ -92,6 +96,9 @@ pub struct ProcessRequest {
 pub struct SerializablePtyRequest {
     pub term: String,
     pub size: SerializablePtySize,
+    /// RFC 4254 section 8 opcodes with their arguments.
+    #[serde(default)]
+    pub modes: Vec<(u8, u32)>,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Serialize)]
@@ -1177,6 +1184,11 @@ where
         let pair = pty_system
             .openpty(pty.size.into())
             .context("failed to open PTY")?;
+        #[cfg(target_os = "linux")]
+        if !pty.modes.is_empty() {
+            let path = pair.master.tty_name().context("PTY has no name")?;
+            apply_terminal_modes(&path, &pty.modes).context("failed to set the terminal modes")?;
+        }
 
         let mut builder = CommandBuilder::new(&shell);
         builder.cwd(&cwd);
@@ -1219,7 +1231,7 @@ where
     .context("PTY spawn task failed")??;
 
     let (mut stream_read, mut stream_write) = tokio::io::split(stream);
-    let (output_tx, mut output_rx) = mpsc::unbounded_channel::<ProcessOutput>();
+    let (output_tx, mut output_rx) = mpsc::channel::<ProcessOutput>(OUTPUT_QUEUE_CHUNKS);
     let (exit_tx, mut exit_rx) = oneshot::channel::<u32>();
     let (control_tx, control_rx) = std_mpsc::channel::<PtyControl>();
     let control_close_tx = control_tx.clone();
@@ -1330,7 +1342,7 @@ where
     let stdout = child.stdout.take().context("missing child stdout")?;
     let stderr = child.stderr.take().context("missing child stderr")?;
     let (mut stream_read, mut stream_write) = tokio::io::split(stream);
-    let (output_tx, mut output_rx) = mpsc::unbounded_channel::<ProcessOutput>();
+    let (output_tx, mut output_rx) = mpsc::channel::<ProcessOutput>(OUTPUT_QUEUE_CHUNKS);
     let (exit_tx, mut exit_rx) = oneshot::channel::<u32>();
 
     // On non-Unix we use a kill channel to signal the wait task because we
@@ -1526,7 +1538,7 @@ where
 async fn read_process_stream<R>(
     mut stream: R,
     which: ProcessStream,
-    output_tx: mpsc::UnboundedSender<ProcessOutput>,
+    output_tx: mpsc::Sender<ProcessOutput>,
 ) where
     R: AsyncRead + Unpin + Send + 'static,
 {
@@ -1540,7 +1552,7 @@ async fn read_process_stream<R>(
                     ProcessStream::Stdout => ProcessOutput::Stdout(chunk),
                     ProcessStream::Stderr => ProcessOutput::Stderr(chunk),
                 };
-                if output_tx.send(message).is_err() {
+                if output_tx.send(message).await.is_err() {
                     break;
                 }
             }
@@ -1552,17 +1564,111 @@ async fn read_process_stream<R>(
     }
 }
 
-fn run_pty_reader(
-    mut reader: Box<dyn Read + Send>,
-    output_tx: mpsc::UnboundedSender<ProcessOutput>,
-) {
+/// Set the modes that the client asked for before the child sees the terminal.
+/// Modes without a Linux equivalent are ignored, as RFC 4254 allows.
+#[cfg(target_os = "linux")]
+fn apply_terminal_modes(path: &std::path::Path, modes: &[(u8, u32)]) -> Result<()> {
+    use rustix::termios::{
+        ControlModes, InputModes, LocalModes, OptionalActions, OutputModes, SpecialCodeIndex,
+        tcgetattr, tcsetattr,
+    };
+    use std::os::unix::fs::OpenOptionsExt;
+
+    let terminal = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .custom_flags(nix::fcntl::OFlag::O_NOCTTY.bits())
+        .open(path)?;
+    let mut settings = tcgetattr(&terminal)?;
+    for &(code, value) in modes {
+        let on = value != 0;
+        let special = match code {
+            1 => Some(SpecialCodeIndex::VINTR),
+            2 => Some(SpecialCodeIndex::VQUIT),
+            3 => Some(SpecialCodeIndex::VERASE),
+            4 => Some(SpecialCodeIndex::VKILL),
+            5 => Some(SpecialCodeIndex::VEOF),
+            6 => Some(SpecialCodeIndex::VEOL),
+            7 => Some(SpecialCodeIndex::VEOL2),
+            8 => Some(SpecialCodeIndex::VSTART),
+            9 => Some(SpecialCodeIndex::VSTOP),
+            10 => Some(SpecialCodeIndex::VSUSP),
+            12 => Some(SpecialCodeIndex::VREPRINT),
+            13 => Some(SpecialCodeIndex::VWERASE),
+            14 => Some(SpecialCodeIndex::VLNEXT),
+            16 => Some(SpecialCodeIndex::VSWTC),
+            18 => Some(SpecialCodeIndex::VDISCARD),
+            _ => None,
+        };
+        if let Some(index) = special {
+            // 255 disables a character, which Linux writes as 0.
+            settings.special_codes[index] = match u8::try_from(value) {
+                Ok(255) | Err(_) => 0,
+                Ok(character) => character,
+            };
+            continue;
+        }
+        match code {
+            30 => settings.input_modes.set(InputModes::IGNPAR, on),
+            31 => settings.input_modes.set(InputModes::PARMRK, on),
+            32 => settings.input_modes.set(InputModes::INPCK, on),
+            33 => settings.input_modes.set(InputModes::ISTRIP, on),
+            34 => settings.input_modes.set(InputModes::INLCR, on),
+            35 => settings.input_modes.set(InputModes::IGNCR, on),
+            36 => settings.input_modes.set(InputModes::ICRNL, on),
+            37 => settings.input_modes.set(InputModes::IUCLC, on),
+            38 => settings.input_modes.set(InputModes::IXON, on),
+            39 => settings.input_modes.set(InputModes::IXANY, on),
+            40 => settings.input_modes.set(InputModes::IXOFF, on),
+            41 => settings.input_modes.set(InputModes::IMAXBEL, on),
+            42 => settings.input_modes.set(InputModes::IUTF8, on),
+            50 => settings.local_modes.set(LocalModes::ISIG, on),
+            51 => settings.local_modes.set(LocalModes::ICANON, on),
+            52 => settings.local_modes.set(LocalModes::XCASE, on),
+            53 => settings.local_modes.set(LocalModes::ECHO, on),
+            54 => settings.local_modes.set(LocalModes::ECHOE, on),
+            55 => settings.local_modes.set(LocalModes::ECHOK, on),
+            56 => settings.local_modes.set(LocalModes::ECHONL, on),
+            57 => settings.local_modes.set(LocalModes::NOFLSH, on),
+            58 => settings.local_modes.set(LocalModes::TOSTOP, on),
+            59 => settings.local_modes.set(LocalModes::IEXTEN, on),
+            60 => settings.local_modes.set(LocalModes::ECHOCTL, on),
+            61 => settings.local_modes.set(LocalModes::ECHOKE, on),
+            62 => settings.local_modes.set(LocalModes::PENDIN, on),
+            70 => settings.output_modes.set(OutputModes::OPOST, on),
+            71 => settings.output_modes.set(OutputModes::OLCUC, on),
+            72 => settings.output_modes.set(OutputModes::ONLCR, on),
+            73 => settings.output_modes.set(OutputModes::OCRNL, on),
+            74 => settings.output_modes.set(OutputModes::ONOCR, on),
+            75 => settings.output_modes.set(OutputModes::ONLRET, on),
+            90 | 91 if on => {
+                settings.control_modes.remove(ControlModes::CSIZE);
+                settings.control_modes.insert(if code == 90 {
+                    ControlModes::CS7
+                } else {
+                    ControlModes::CS8
+                });
+            }
+            92 => settings.control_modes.set(ControlModes::PARENB, on),
+            93 => settings.control_modes.set(ControlModes::PARODD, on),
+            // A speed of 0 would hang the line up.
+            128 if on => settings.set_input_speed(value)?,
+            129 if on => settings.set_output_speed(value)?,
+            _ => debug!("ignored terminal mode {code}"),
+        }
+    }
+    tcsetattr(&terminal, OptionalActions::Now, &settings)?;
+    Ok(())
+}
+
+fn run_pty_reader(mut reader: Box<dyn Read + Send>, output_tx: mpsc::Sender<ProcessOutput>) {
     let mut buffer = vec![0_u8; 8192];
     loop {
         match reader.read(&mut buffer) {
             Ok(0) => break,
             Ok(read) => {
                 if output_tx
-                    .send(ProcessOutput::Stdout(buffer[..read].to_vec()))
+                    .blocking_send(ProcessOutput::Stdout(buffer[..read].to_vec()))
                     .is_err()
                 {
                     break;
@@ -1809,6 +1915,87 @@ mod tests {
     #[cfg(unix)]
     use std::fs::File;
 
+    fn shell_process(command: &str, pty: Option<SerializablePtyRequest>) -> (ExecutorHello, ProcessRequest) {
+        (
+            ExecutorHello {
+                home_dir: PathBuf::from("/tmp"),
+                shell: PathBuf::from("/bin/sh"),
+                exec_mode: ExecMode::ShellCommand,
+            },
+            ProcessRequest {
+                pty,
+                env: BTreeMap::from([("PATH".to_string(), "/usr/bin:/bin".to_string())]),
+                command: Some(command.to_string()),
+            },
+        )
+    }
+
+    async fn output_until_exit<R: AsyncRead + Unpin>(stream: &mut R) -> (String, u32) {
+        let mut text = Vec::new();
+        loop {
+            match read_session_message::<_, ProcessOutput>(stream).await.unwrap() {
+                Some(ProcessOutput::Stdout(data) | ProcessOutput::Stderr(data)) => {
+                    text.extend(data);
+                }
+                Some(ProcessOutput::ExitStatus(code)) => {
+                    return (String::from_utf8_lossy(&text).into_owned(), code);
+                }
+                None => panic!("stream ended without an exit status"),
+            }
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn requested_terminal_modes_reach_the_child() {
+        let pty = SerializablePtyRequest {
+            term: "xterm".to_string(),
+            size: SerializablePtySize {
+                rows: 24,
+                cols: 80,
+                pixel_width: 0,
+                pixel_height: 0,
+            },
+            // Interrupt on ^X, no suspend character, no echo, raw input; the
+            // last one is not a Linux mode.
+            modes: vec![(1, 24), (10, 255), (53, 0), (51, 0), (15, 1)],
+        };
+        let (hello, request) = shell_process("stty -a", Some(pty));
+        let (mut client, service) = tokio::io::duplex(MAX_SESSION_MESSAGE_SIZE);
+        start_pty_process_service(hello, request, service)
+            .await
+            .unwrap();
+        let (text, code) = output_until_exit(&mut client).await;
+        assert_eq!(code, 0, "{text}");
+        for expected in ["intr = ^X;", "susp = <undef>;", "-echo ", "-icanon"] {
+            assert!(text.contains(expected), "missing {expected:?} in {text}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_stalled_client_stops_the_process() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let progress = dir.path().join("progress");
+        // One byte is recorded for each 64 KiB block written.
+        let (hello, request) = shell_process(
+            &format!(
+                "i=0; while [ $i -lt 256 ]; do head -c 65536 /dev/zero; printf x >> {}; i=$((i+1)); done",
+                progress.display()
+            ),
+            None,
+        );
+        let (mut client, service) = tokio::io::duplex(4096);
+        start_piped_process_service(hello, request, service)
+            .await
+            .unwrap();
+        tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+        let written = std::fs::metadata(&progress).map_or(0, |file| file.len());
+        assert!(written < 16, "{written} blocks were buffered for a stalled client");
+
+        let (text, code) = output_until_exit(&mut client).await;
+        assert_eq!((text.len(), code), (256 * 65536, 0));
+    }
+
     #[cfg(unix)]
     #[test]
     fn rejects_control_messages_with_multiple_attached_fds() {
@@ -1950,6 +2137,7 @@ mod windows_tests {
                     pixel_width: 0,
                     pixel_height: 0,
                 },
+                modes: Vec::new(),
             }),
             env: BTreeMap::new(),
             command: None,

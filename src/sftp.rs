@@ -1,5 +1,5 @@
 use std::collections::HashMap;
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 
 use russh_sftp::protocol::{
     Attrs, Data, File, FileAttributes, Handle, Name, OpenFlags, Status, StatusCode, Version,
@@ -41,12 +41,9 @@ impl LocalSftp {
     }
 
     fn resolve_path(&self, path: &str) -> PathBuf {
-        let input = Path::new(path);
-        if input.is_absolute() {
-            normalize_path(PathBuf::from("/"), input)
-        } else {
-            normalize_path(self.root_dir.clone(), input)
-        }
+        // The kernel resolves `..` after any symlink before it, so the path is
+        // passed on as it was given. An absolute path replaces the base.
+        self.root_dir.join(path)
     }
 
     fn ok_status(id: u32) -> Status {
@@ -79,10 +76,15 @@ impl russh_sftp::server::Handler for LocalSftp {
         id: u32,
         filename: String,
         pflags: OpenFlags,
-        _attrs: FileAttributes,
+        attrs: FileAttributes,
     ) -> Result<Handle, Self::Error> {
         let path = self.resolve_path(&filename);
-        let std_options: std::fs::OpenOptions = pflags.into();
+        #[cfg_attr(not(unix), allow(unused_mut))]
+        let mut std_options: std::fs::OpenOptions = pflags.into();
+        #[cfg(unix)]
+        std::os::unix::fs::OpenOptionsExt::mode(&mut std_options, creation_mode(&attrs, 0o666));
+        #[cfg(not(unix))]
+        let _ = attrs;
         let std_file = std_options.open(&path).map_err(io_error_to_status)?;
         let file = TokioFile::from_std(std_file);
 
@@ -224,10 +226,16 @@ impl russh_sftp::server::Handler for LocalSftp {
         &mut self,
         id: u32,
         path: String,
-        _attrs: FileAttributes,
+        attrs: FileAttributes,
     ) -> Result<Status, Self::Error> {
         let path = self.resolve_path(&path);
-        fs::create_dir(path).await.map_err(io_error_to_status)?;
+        #[cfg_attr(not(unix), allow(unused_mut))]
+        let mut builder = std::fs::DirBuilder::new();
+        #[cfg(unix)]
+        std::os::unix::fs::DirBuilderExt::mode(&mut builder, creation_mode(&attrs, 0o777));
+        #[cfg(not(unix))]
+        let _ = attrs;
+        builder.create(path).map_err(io_error_to_status)?;
         Ok(Self::ok_status(id))
     }
 
@@ -241,7 +249,17 @@ impl russh_sftp::server::Handler for LocalSftp {
         let path = self.resolve_path(&path);
         let display = match fs::canonicalize(&path).await {
             Ok(canonical) => canonical,
-            Err(_) => path,
+            // As OpenSSH does, allow the last component to be missing.
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                let (Some(parent), Some(name)) = (path.parent(), path.file_name()) else {
+                    return Err(io_error_to_status(error));
+                };
+                fs::canonicalize(parent)
+                    .await
+                    .map_err(io_error_to_status)?
+                    .join(name)
+            }
+            Err(error) => return Err(io_error_to_status(error)),
         };
 
         Ok(Name {
@@ -267,9 +285,7 @@ impl russh_sftp::server::Handler for LocalSftp {
     ) -> Result<Status, Self::Error> {
         let oldpath = self.resolve_path(&oldpath);
         let newpath = self.resolve_path(&newpath);
-        fs::rename(oldpath, newpath)
-            .await
-            .map_err(io_error_to_status)?;
+        rename_new(&oldpath, &newpath).map_err(io_error_to_status)?;
         Ok(Self::ok_status(id))
     }
 
@@ -285,11 +301,14 @@ impl russh_sftp::server::Handler for LocalSftp {
     async fn symlink(
         &mut self,
         _id: u32,
-        linkpath: String,
         targetpath: String,
+        linkpath: String,
     ) -> Result<Status, Self::Error> {
+        // OpenSSH sends the target first, the reverse of the draft, and keeps it
+        // so for compatibility (its PROTOCOL file, section 4.1). Its sftp is
+        // the client in use. The target is stored as given: a relative one is
+        // relative to the link.
         let linkpath = self.resolve_path(&linkpath);
-        let targetpath = self.resolve_path(&targetpath);
 
         #[cfg(unix)]
         {
@@ -305,26 +324,34 @@ impl russh_sftp::server::Handler for LocalSftp {
     }
 }
 
-fn normalize_path(base: PathBuf, input: &Path) -> PathBuf {
-    let mut out = base;
+#[cfg(unix)]
+fn creation_mode(attrs: &FileAttributes, default: u32) -> u32 {
+    attrs.permissions.map_or(default, |mode| mode & 0o7777)
+}
 
-    for component in input.components() {
-        match component {
-            Component::Prefix(prefix) => out.push(prefix.as_os_str()),
-            Component::RootDir => out = PathBuf::from("/"),
-            Component::CurDir => {}
-            Component::ParentDir => {
-                out.pop();
-            }
-            Component::Normal(part) => out.push(part),
+/// SSH_FXP_RENAME fails when the new name exists (draft-ietf-secsh-filexfer-02
+/// section 6.5).
+fn rename_new(old: &Path, new: &Path) -> std::io::Result<()> {
+    #[cfg(target_os = "linux")]
+    {
+        use rustix::fs::{CWD, RenameFlags, renameat_with};
+        use rustix::io::Errno;
+
+        match renameat_with(CWD, old, CWD, new, RenameFlags::NOREPLACE) {
+            // The filesystem or kernel lacks RENAME_NOREPLACE.
+            Err(Errno::INVAL | Errno::NOSYS) => {}
+            result => return result.map_err(Into::into),
         }
     }
-
-    if out.as_os_str().is_empty() {
-        PathBuf::from("/")
-    } else {
-        out
+    if std::fs::symlink_metadata(old)?.is_dir() {
+        if std::fs::symlink_metadata(new).is_ok() {
+            return Err(std::io::ErrorKind::AlreadyExists.into());
+        }
+        return std::fs::rename(old, new);
     }
+    // link(2) never replaces a name, so this stays atomic for files.
+    std::fs::hard_link(old, new)?;
+    std::fs::remove_file(old)
 }
 
 fn io_error_to_status(error: std::io::Error) -> StatusReply {
@@ -370,5 +397,83 @@ mod tests {
 
         assert_eq!(data.data.len(), MAX_SFTP_READ_LEN as usize);
         assert!(data.data.iter().all(|byte| *byte == b'x'));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn creation_modes_are_applied() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tempdir = TempDir::new().unwrap();
+        let mut sftp = LocalSftp::new(tempdir.path().to_path_buf());
+        let attrs = |mode| FileAttributes {
+            permissions: Some(mode),
+            ..FileAttributes::empty()
+        };
+        sftp.open(
+            1,
+            "secret".to_string(),
+            OpenFlags::WRITE | OpenFlags::CREATE,
+            attrs(0o600),
+        )
+        .await
+        .unwrap();
+        sftp.mkdir(2, "private".to_string(), attrs(0o700))
+            .await
+            .unwrap();
+        for (name, expected) in [("secret", 0o600), ("private", 0o700)] {
+            let metadata = std::fs::metadata(tempdir.path().join(name)).unwrap();
+            assert_eq!(metadata.permissions().mode() & 0o7777, expected, "{name}");
+        }
+    }
+
+    #[tokio::test]
+    async fn rename_never_replaces() {
+        let tempdir = TempDir::new().unwrap();
+        let mut sftp = LocalSftp::new(tempdir.path().to_path_buf());
+        std::fs::write(tempdir.path().join("a"), "a").unwrap();
+        std::fs::write(tempdir.path().join("b"), "b").unwrap();
+        assert!(
+            sftp.rename(1, "a".to_string(), "b".to_string())
+                .await
+                .is_err()
+        );
+        assert_eq!(std::fs::read(tempdir.path().join("b")).unwrap(), b"b");
+        sftp.rename(2, "a".to_string(), "c".to_string())
+            .await
+            .unwrap();
+        assert_eq!(std::fs::read(tempdir.path().join("c")).unwrap(), b"a");
+        assert!(!tempdir.path().join("a").exists());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn links_and_parent_components_keep_their_meaning() {
+        let tempdir = TempDir::new().unwrap();
+        let root = tempdir.path();
+        let mut sftp = LocalSftp::new(root.to_path_buf());
+        std::fs::create_dir_all(root.join("real/inner")).unwrap();
+        std::fs::write(root.join("real/file"), "real").unwrap();
+        std::fs::write(root.join("file"), "top").unwrap();
+
+        // The argument order of OpenSSH: target, then link.
+        sftp.symlink(1, "../file".to_string(), "real/link".to_string())
+            .await
+            .unwrap();
+        assert_eq!(
+            std::fs::read_link(root.join("real/link")).unwrap(),
+            Path::new("../file")
+        );
+
+        // `alias/..` is real/, not the directory that holds alias.
+        std::os::unix::fs::symlink("real/inner", root.join("alias")).unwrap();
+        let attrs = sftp.stat(2, "alias/../file".to_string()).await.unwrap();
+        assert_eq!(attrs.attrs.size, Some(4));
+        let name = sftp
+            .realpath(3, "alias/../new".to_string())
+            .await
+            .unwrap();
+        let expected = std::fs::canonicalize(root).unwrap().join("real/new");
+        assert_eq!(name.files[0].filename, expected.to_string_lossy());
     }
 }

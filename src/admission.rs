@@ -274,9 +274,13 @@ impl AdmissionState {
         }
 
         let auth_failure_ban_window = self.config.auth_failure_ban_window;
+        let limit_per_minute = self.config.new_connections_per_minute_per_ip;
+        let burst_limit = self.config.new_connections_burst_per_ip;
         self.per_peer.retain(|_, peer| {
             peer.refresh_transient_state(now, auth_failure_ban_window);
-            !peer.can_be_removed()
+            peer.connection_bucket
+                .refill(limit_per_minute, burst_limit, now);
+            !peer.can_be_removed(burst_limit)
         });
         self.last_peer_sweep = now;
     }
@@ -287,8 +291,13 @@ impl AdmissionState {
         };
 
         peer.refresh_transient_state(now, self.config.auth_failure_ban_window);
+        peer.connection_bucket.refill(
+            self.config.new_connections_per_minute_per_ip,
+            self.config.new_connections_burst_per_ip,
+            now,
+        );
 
-        if peer.can_be_removed() {
+        if peer.can_be_removed(self.config.new_connections_burst_per_ip) {
             self.per_peer.remove(&peer_ip);
         }
     }
@@ -323,10 +332,13 @@ impl PeerState {
         prune_before(&mut self.auth_failures, now - auth_failure_ban_window);
     }
 
-    fn can_be_removed(&self) -> bool {
+    /// Forgetting a peer refills its bucket, so its connections must have been
+    /// paid back first.
+    fn can_be_removed(&self, burst_limit: usize) -> bool {
         self.unauthenticated_connections == 0
             && self.banned_until.is_none()
             && self.auth_failures.is_empty()
+            && self.connection_bucket.tokens >= burst_limit as f64
     }
 }
 
@@ -471,6 +483,27 @@ mod tests {
 
         controller
             .try_acquire_at(peer, now + Duration::from_secs(10))
+            .unwrap();
+    }
+
+    #[test]
+    fn sequential_connections_stay_rate_limited() {
+        let mut config = test_config();
+        config.new_connections_burst_per_ip = 2;
+        config.new_connections_per_minute_per_ip = 6;
+        let controller = AdmissionController::new(config);
+        let now = Instant::now();
+        let peer = IpAddr::V4(Ipv4Addr::new(10, 0, 0, 7));
+
+        // Each connection closes before the next one opens.
+        drop(controller.try_acquire_at(peer, now).unwrap());
+        drop(controller.try_acquire_at(peer, now).unwrap());
+        assert_eq!(
+            controller.try_acquire_at(peer, now).unwrap_err(),
+            RejectReason::ConnectionRateLimited
+        );
+        controller
+            .try_acquire_at(peer, now + Duration::from_secs(11))
             .unwrap();
     }
 
