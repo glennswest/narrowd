@@ -1879,9 +1879,8 @@ mod tests {
     #[test]
     fn makes_host_keys_only_in_directories_of_their_own() {
         let tempdir = TempDir::new().unwrap();
-        let mode = |path: &std::path::Path| {
-            std::fs::metadata(path).unwrap().permissions().mode() & 0o777
-        };
+        let mode =
+            |path: &std::path::Path| std::fs::metadata(path).unwrap().permissions().mode() & 0o777;
 
         let made = tempdir.path().join("made");
         load_or_generate_host_key(&made.join("ssh_host_ed25519_key")).unwrap();
