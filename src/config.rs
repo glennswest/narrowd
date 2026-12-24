@@ -25,7 +25,7 @@ PermitExec yes
 Subsystem sftp internal-sftp
 AllowTcpForwarding yes
 AllowRemoteForwarding yes
-GatewayPorts yes
+GatewayPorts no
 
 # Public exposure hardening defaults
 MaxUnauthConnectionsGlobal 16
@@ -292,7 +292,7 @@ impl AppConfig {
             sftp_enabled: true,
             allow_tcp_forwarding: true,
             allow_remote_forwarding: true,
-            gateway_ports: true,
+            gateway_ports: false,
             max_unauth_connections_global: 16,
             max_unauth_connections_per_ip: 3,
             max_unauth_connections_per_subnet: 8,

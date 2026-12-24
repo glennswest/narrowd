@@ -52,7 +52,9 @@ use tokio::process::{ChildStdin, Command};
 use tokio::sync::{mpsc, oneshot};
 
 #[cfg(unix)]
-pub use crate::accounts::{AccountPolicy, DEFAULT_KEYS_FILES, become_user};
+use crate::accounts::UsedSessions;
+#[cfg(unix)]
+pub use crate::accounts::{AccountPolicy, DEFAULT_KEYS_FILES, LoginProof, become_user};
 use crate::config::ExecMode;
 use crate::sftp::LocalSftp;
 
@@ -168,6 +170,57 @@ impl ExecutorHello {
     }
 }
 
+/// What a remote forward listens on. `localhost` is every loopback address and an
+/// empty address, or `*`, every address there is (RFC 4254 section 7.1), so that
+/// takes one socket for IPv4 and one for IPv6.
+struct ForwardListener {
+    first: TcpListener,
+    second: Option<TcpListener>,
+}
+
+impl ForwardListener {
+    async fn bind(address: &str, port: u16) -> std::io::Result<Self> {
+        let (first, second) = match address {
+            "localhost" => ("127.0.0.1", Some(std::net::Ipv6Addr::LOCALHOST)),
+            "" | "*" => ("0.0.0.0", Some(std::net::Ipv6Addr::UNSPECIFIED)),
+            address => (address, None),
+        };
+        let first = TcpListener::bind((first, port)).await?;
+        let port = first.local_addr()?.port();
+        // The system may have no IPv6.
+        let second = second.and_then(|address| {
+            bind_ipv6_only(address, port)
+                .inspect_err(|err| debug!("no remote forward on [{address}]:{port}: {err}"))
+                .ok()
+        });
+        Ok(Self { first, second })
+    }
+
+    fn port(&self) -> std::io::Result<u16> {
+        Ok(self.first.local_addr()?.port())
+    }
+
+    async fn accept(&self) -> std::io::Result<(TcpStream, std::net::SocketAddr)> {
+        match &self.second {
+            None => self.first.accept().await,
+            Some(second) => tokio::select! {
+                accepted = self.first.accept() => accepted,
+                accepted = second.accept() => accepted,
+            },
+        }
+    }
+}
+
+/// Without this option the socket for `::` takes the IPv4 addresses as well.
+fn bind_ipv6_only(address: std::net::Ipv6Addr, port: u16) -> std::io::Result<TcpListener> {
+    let socket = tokio::net::TcpSocket::new_v6()?;
+    #[cfg(unix)]
+    rustix::net::sockopt::set_ipv6_v6only(&socket, true)?;
+    socket.set_reuseaddr(true)?;
+    socket.bind((address, port).into())?;
+    socket.listen(128)
+}
+
 pub struct StartedRemoteForward {
     pub token: u64,
     pub bound_port: u32,
@@ -190,6 +243,7 @@ enum ExecutorRequest {
     OpenLogin {
         request_id: u64,
         user: String,
+        proof: LoginProof,
     },
     StartProcess {
         request_id: u64,
@@ -283,6 +337,7 @@ struct ExecutorState {
     writer: Arc<Mutex<ControlWriter>>,
     hello: Option<ExecutorHello>,
     accounts: Option<AccountPolicy>,
+    used_sessions: UsedSessions,
     remote_forwards: HashMap<u64, tokio::task::JoinHandle<()>>,
 }
 
@@ -329,12 +384,13 @@ pub async fn run_from_control_stdin() -> Result<()> {
         writer,
         hello: None,
         accounts: None,
+        used_sessions: UsedSessions::default(),
         remote_forwards: HashMap::new(),
     };
 
     while let Some((request, attached_fd)) = request_rx.recv().await {
         match request {
-            ExecutorRequest::Accounts(accounts) => state.accounts = Some(accounts),
+            ExecutorRequest::Accounts(accounts) => state.manage_accounts(accounts)?,
             ExecutorRequest::CheckKey {
                 request_id,
                 user,
@@ -345,7 +401,11 @@ pub async fn run_from_control_stdin() -> Result<()> {
                     .and_then(|policy| policy.check_key(&user, &key));
                 state.send_request_result(request_id, result.map(|_| ResponseDetail::Empty))?;
             }
-            ExecutorRequest::OpenLogin { request_id, user } => match state.open_login(&user) {
+            ExecutorRequest::OpenLogin {
+                request_id,
+                user,
+                proof,
+            } => match state.open_login(&user, &proof) {
                 Ok((detail, control)) => state.send_response(
                     &ExecutorResponse::RequestOk { request_id, detail },
                     Some(control),
@@ -353,6 +413,9 @@ pub async fn run_from_control_stdin() -> Result<()> {
                 Err(err) => state.send_request_result(request_id, Err(err))?,
             },
             ExecutorRequest::Hello(hello) => {
+                if state.hello.is_some() {
+                    anyhow::bail!("the settings of an executor cannot be changed");
+                }
                 state.hello = Some(hello);
                 state.send_response(&ExecutorResponse::HelloAck, None)?;
             }
@@ -556,11 +619,12 @@ impl ExecutorClient {
         }
     }
 
-    pub async fn open_login(&self, user: &str) -> Result<OpenedLogin> {
+    pub async fn open_login(&self, user: &str, proof: LoginProof) -> Result<OpenedLogin> {
         let request_id = self.inner.next_request_id();
         let request = ExecutorRequest::OpenLogin {
             request_id,
             user: user.to_string(),
+            proof,
         };
         let packet = self.inner.request_packet(request, None).await?;
         match (packet.message, packet.attached_fd) {
@@ -933,9 +997,24 @@ impl ExecutorState {
             .ok_or_else(|| anyhow!("this executor decides about no logins"))
     }
 
+    /// Once, before the process that asks reads the network. After that it may be
+    /// somebody else who asks, for a policy that approves their key.
+    fn manage_accounts(&mut self, accounts: AccountPolicy) -> Result<()> {
+        if self.accounts.is_some() {
+            anyhow::bail!("the settings of an executor cannot be changed");
+        }
+        self.accounts = Some(accounts);
+        Ok(())
+    }
+
     /// Start an executor that becomes the user before it does anything else.
-    fn open_login(&self, user: &str) -> Result<(ResponseDetail, OwnedFd)> {
-        let account = self.accounts()?.account(user)?;
+    fn open_login(&mut self, user: &str, proof: &LoginProof) -> Result<(ResponseDetail, OwnedFd)> {
+        let mut used = std::mem::take(&mut self.used_sessions);
+        let checked = self
+            .accounts()
+            .and_then(|policy| policy.check_login(user, proof, &mut used));
+        self.used_sessions = used;
+        let account = checked?;
         let exec_mode = self
             .hello
             .as_ref()
@@ -955,6 +1034,12 @@ impl ExecutorState {
         } else {
             "/usr/local/bin:/usr/bin:/bin:/usr/local/sbin:/usr/sbin:/sbin"
         };
+        // Our `scp` for the old protocol, for a system that has no other.
+        let own = std::env::current_exe()
+            .ok()
+            .and_then(|program| Some(program.parent()?.join("bin")))
+            .filter(|own| own.is_absolute() && own.join("scp").exists())
+            .map_or_else(String::new, |own| format!(":{}", own.display()));
         // The running program, even when an upgrade has replaced its file: a newer
         // one may speak another control protocol.
         let running = PathBuf::from("/proc/self/exe");
@@ -968,7 +1053,7 @@ impl ExecutorState {
             .arg("--internal-user")
             .arg(&account.name)
             .env_clear()
-            .env("PATH", search)
+            .env("PATH", format!("{search}{own}"))
             .current_dir("/")
             .stdin(Stdio::from(child_fd))
             .spawn()
@@ -1079,13 +1164,12 @@ impl ExecutorState {
         bind_port: u16,
     ) -> Result<u16> {
         self.hello()?;
-        let listener = TcpListener::bind((bind_address.as_str(), bind_port))
+        let listener = ForwardListener::bind(&bind_address, bind_port)
             .await
             .with_context(|| format!("failed to bind remote forward {bind_address}:{bind_port}"))?;
         let bound_port = listener
-            .local_addr()
-            .context("failed to inspect remote-forward listener address")?
-            .port();
+            .port()
+            .context("failed to inspect remote-forward listener address")?;
         let writer = Arc::clone(&self.writer);
 
         let task = tokio::spawn(async move {
@@ -1406,13 +1490,12 @@ impl ExecutorClient {
             .inner
             .next_forward_token
             .fetch_add(1, Ordering::Relaxed);
-        let listener = TcpListener::bind((bind_address.as_str(), bind_port))
+        let listener = ForwardListener::bind(&bind_address, bind_port)
             .await
             .with_context(|| format!("failed to bind remote forward {bind_address}:{bind_port}"))?;
         let bound_port = listener
-            .local_addr()
-            .context("failed to inspect remote-forward listener address")?
-            .port();
+            .port()
+            .context("failed to inspect remote-forward listener address")?;
 
         let reg = RemoteForwardRegistration {
             session_handle,
@@ -2669,6 +2752,35 @@ mod windows_tests {
         assert!(refused.to_string().contains("too long"));
     }
 
+    #[test]
+    fn the_policy_for_logins_is_set_once() {
+        let (control, _other) = socketpair(
+            AddressFamily::Unix,
+            SockType::SeqPacket,
+            None,
+            SockFlag::empty(),
+        )
+        .unwrap();
+        let mut state = ExecutorState {
+            writer: Arc::new(Mutex::new(ControlWriter { fd: control })),
+            hello: None,
+            accounts: None,
+            used_sessions: UsedSessions::default(),
+            remote_forwards: HashMap::new(),
+        };
+        let policy = |file: &str| AccountPolicy {
+            keys_files: vec![file.to_string()],
+            allow_users: Vec::new(),
+            strict_modes: true,
+            max_size: 1,
+            max_entries: 1,
+            shell: None,
+        };
+        state.manage_accounts(policy("mine")).unwrap();
+        assert!(state.manage_accounts(policy("/tmp/theirs")).is_err());
+        assert_eq!(state.accounts().unwrap().keys_files, ["mine"]);
+    }
+
     #[tokio::test]
     async fn an_adopted_executor_ends_with_its_last_client() {
         let (control, executor) = socketpair(
@@ -2735,5 +2847,29 @@ mod windows_tests {
         assert_eq!(exit_status, Some(0));
         assert_eq!(String::from_utf8(stdout).unwrap(), "executor-ok\r\n");
         assert!(stderr.is_empty(), "unexpected stderr: {stderr:?}");
+    }
+
+    #[tokio::test]
+    async fn localhost_is_both_loopback_addresses() {
+        let listener = ForwardListener::bind("localhost", 0).await.unwrap();
+        let port = listener.port().unwrap();
+        let accepting = tokio::spawn(async move {
+            for _ in 0..2 {
+                let (_, from) = listener.accept().await.unwrap();
+                assert!(from.ip().is_loopback());
+            }
+        });
+        TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+        TcpStream::connect(("::1", port)).await.unwrap();
+        accepting.await.unwrap();
+
+        let one = ForwardListener::bind("127.0.0.1", 0).await.unwrap();
+        let port = one.port().unwrap();
+        assert!(TcpStream::connect(("::1", port)).await.is_err());
+        let all = ForwardListener::bind("", 0).await.unwrap();
+        let port = all.port().unwrap();
+        for address in ["127.0.0.1", "::1"] {
+            TcpStream::connect((address, port)).await.unwrap();
+        }
     }
 }

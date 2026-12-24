@@ -600,7 +600,7 @@ if ((Test-Path $configFile) -and -not $Force) {
             'Subsystem sftp internal-sftp'
             'AllowTcpForwarding yes'
             'AllowRemoteForwarding yes'
-            'GatewayPorts yes'
+            'GatewayPorts no'
             ''
             '# --- public-exposure hardening ---'
             'MaxUnauthConnectionsGlobal 16'

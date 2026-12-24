@@ -3,6 +3,7 @@
 //! This runs in the executor, which is root. The process that reads the network
 //! has no access to these files.
 
+use std::collections::{HashSet, VecDeque};
 use std::fs::{self, File, OpenOptions};
 use std::io::{ErrorKind, Read};
 use std::os::fd::AsRawFd;
@@ -13,7 +14,9 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use anyhow::{Context, Result, bail};
 use nix::fcntl::OFlag;
 use nix::unistd::{Gid, Uid, User};
-use russh::keys::ssh_key::AuthorizedKeys;
+use russh::keys::signature::Verifier;
+use russh::keys::ssh_encoding::{Decode, Encode, Reader};
+use russh::keys::ssh_key::{Algorithm, AuthorizedKeys, PublicKey, Signature};
 use serde::{Deserialize, Serialize};
 
 pub const DEFAULT_KEYS_FILES: [&str; 2] = [".ssh/authorized_keys", ".ssh/authorized_keys2"];
@@ -29,6 +32,98 @@ pub struct AccountPolicy {
     pub max_entries: usize,
     /// Used instead of the shell in the passwd file.
     pub shell: Option<PathBuf>,
+}
+
+/// Sessions that are remembered so that none logs in twice.
+const MAX_SESSIONS: usize = 65_536;
+
+/// Without it no account expires. A file that cannot be read refuses the login.
+#[cfg(not(test))]
+const SHADOW: &str = "/etc/shadow";
+/// Unit tests do not run as root, who alone can read the real one.
+#[cfg(test)]
+const SHADOW: &str = "/nonexistent/shadow";
+
+/// What a client signed to log in (RFC 4252 section 7).
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct LoginProof {
+    pub session_id: Vec<u8>,
+    /// The request up to the signature. It names the user and the key.
+    pub request: Vec<u8>,
+    pub signature: Vec<u8>,
+}
+
+impl LoginProof {
+    /// The key that signed this login of this user.
+    fn verify(&self, user: &str) -> Result<PublicKey> {
+        // The longest exchange hash is SHA-512.
+        if !(20..=64).contains(&self.session_id.len()) {
+            bail!("no session identifier");
+        }
+        let mut request = self.request.as_slice();
+        let reader = &mut request;
+        let kind = u8::decode(reader)?;
+        let name = String::decode(reader)?;
+        let service = String::decode(reader)?;
+        let method = String::decode(reader)?;
+        let signed = u8::decode(reader)?;
+        let algorithm = String::decode(reader)?;
+        let key = Vec::<u8>::decode(reader)?;
+        // 50 is SSH_MSG_USERAUTH_REQUEST.
+        if !reader.is_finished()
+            || (kind, signed) != (50, 1)
+            || service != "ssh-connection"
+            || method != "publickey"
+        {
+            bail!("not a login with a key");
+        }
+        if name != user {
+            bail!("signed for another user");
+        }
+        let algorithm = Algorithm::new(&algorithm)?;
+        // SHA-1.
+        if algorithm == (Algorithm::Rsa { hash: None }) {
+            bail!("signature algorithm not allowed");
+        }
+        let mut signature = self.signature.as_slice();
+        let decoded = Signature::decode(&mut signature)?;
+        if !signature.is_empty() || decoded.algorithm() != algorithm {
+            bail!("the signature has another algorithm than the request");
+        }
+        let key = PublicKey::from_bytes(&key)?;
+        if !crate::sshd::is_user_key_algorithm_allowed(&key.algorithm()) {
+            bail!("key algorithm not allowed");
+        }
+        let mut message = Vec::new();
+        self.session_id.as_slice().encode(&mut message)?;
+        message.extend_from_slice(&self.request);
+        if Verifier::verify(&key, &message, &decoded).is_err() {
+            bail!("wrong signature");
+        }
+        Ok(key)
+    }
+}
+
+/// The sessions that have logged in, the latest `MAX_SESSIONS` of them.
+#[derive(Default)]
+pub struct UsedSessions {
+    known: HashSet<Vec<u8>>,
+    order: VecDeque<Vec<u8>>,
+}
+
+impl UsedSessions {
+    fn claim(&mut self, session_id: &[u8]) -> Result<()> {
+        if !self.known.insert(session_id.to_vec()) {
+            bail!("this session has logged in before");
+        }
+        self.order.push_back(session_id.to_vec());
+        if self.order.len() > MAX_SESSIONS
+            && let Some(oldest) = self.order.pop_front()
+        {
+            self.known.remove(&oldest);
+        }
+        Ok(())
+    }
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -71,11 +166,11 @@ impl AccountPolicy {
         if !user.uid.is_root() && Path::new("/etc/nologin").exists() {
             bail!("/etc/nologin exists");
         }
-        match fs::read_to_string("/etc/shadow") {
+        match fs::read_to_string(SHADOW) {
             Ok(shadow) if expired(&shadow, name, today()) => bail!("the account has expired"),
             Ok(_) => {}
             Err(err) if err.kind() == ErrorKind::NotFound => {}
-            Err(err) => return Err(err).context("failed to read /etc/shadow"),
+            Err(err) => return Err(err).context(format!("failed to read {SHADOW}")),
         }
         Ok(Account {
             name: user.name,
@@ -84,6 +179,22 @@ impl AccountPolicy {
             home: user.dir,
             shell,
         })
+    }
+
+    /// The account that a client has proved to be allowed to use. The process that
+    /// asks reads the network, so nothing it says is taken on trust, and one
+    /// signature opens one login.
+    pub fn check_login(
+        &self,
+        name: &str,
+        proof: &LoginProof,
+        used: &mut UsedSessions,
+    ) -> Result<Account> {
+        let key = proof.verify(name)?;
+        self.check_key(name, &key.to_bytes()?)?;
+        let account = self.account(name)?;
+        used.claim(&proof.session_id)?;
+        Ok(account)
     }
 
     /// Whether the user approved the key. The reason is for the log only.
@@ -270,6 +381,132 @@ mod tests {
 
     fn mode(path: &Path, mode: u32) {
         fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
+    }
+
+    /// A login as a client signs it.
+    fn proof(key: &russh::keys::PrivateKey, session_id: &[u8], user: &str) -> LoginProof {
+        use russh::keys::signature::Signer;
+        let mut request = vec![50];
+        for text in [user, "ssh-connection", "publickey"] {
+            text.encode(&mut request).unwrap();
+        }
+        request.push(1);
+        key.algorithm().as_str().encode(&mut request).unwrap();
+        let blob = key.public_key().to_bytes().unwrap();
+        blob.as_slice().encode(&mut request).unwrap();
+        let mut message = Vec::new();
+        session_id.encode(&mut message).unwrap();
+        message.extend_from_slice(&request);
+        let signed: Signature = key.try_sign(&message).unwrap();
+        let mut signature = Vec::new();
+        signed.encode(&mut signature).unwrap();
+        LoginProof {
+            session_id: session_id.to_vec(),
+            request,
+            signature,
+        }
+    }
+
+    fn new_key(algorithm: Algorithm) -> russh::keys::PrivateKey {
+        let mut random = getrandom::rand_core::UnwrapErr(getrandom::SysRng);
+        russh::keys::PrivateKey::random(&mut random, algorithm).unwrap()
+    }
+
+    #[test]
+    fn a_login_needs_the_signature_of_this_user_and_session() {
+        let curve = russh::keys::EcdsaCurve::NistP256;
+        for algorithm in [Algorithm::Ed25519, Algorithm::Ecdsa { curve }] {
+            let key = new_key(algorithm.clone());
+            let good = proof(&key, &[7; 32], "admin");
+            let signer = good.verify("admin").unwrap();
+            assert_eq!(signer.key_data(), key.public_key().key_data());
+            assert!(good.verify("root").is_err());
+
+            // The network process can change anything, but cannot sign.
+            let mut renamed = good.clone();
+            renamed.request = proof(&key, &[7; 32], "root").request;
+            assert!(renamed.verify("root").is_err());
+            let mut moved = good.clone();
+            moved.session_id = vec![8; 32];
+            assert!(moved.verify("admin").is_err());
+            let mut other_key = good.clone();
+            other_key.request = proof(&new_key(algorithm), &[7; 32], "admin").request;
+            assert!(other_key.verify("admin").is_err());
+            for part in 0..3 {
+                let mut changed = good.clone();
+                let bytes = match part {
+                    0 => &mut changed.session_id,
+                    1 => &mut changed.request,
+                    _ => &mut changed.signature,
+                };
+                let last = bytes.len() - 1;
+                bytes[last] ^= 1;
+                assert!(changed.verify("admin").is_err(), "{part}");
+                bytes_cut(&mut changed, part);
+                assert!(changed.verify("admin").is_err(), "{part}");
+            }
+        }
+    }
+
+    fn bytes_cut(proof: &mut LoginProof, part: usize) {
+        match part {
+            0 => proof.session_id.clear(),
+            1 => proof.request.truncate(20),
+            _ => proof.signature.truncate(8),
+        }
+    }
+
+    #[test]
+    fn a_request_without_a_signature_is_no_login() {
+        let key = new_key(Algorithm::Ed25519);
+        let mut probe = proof(&key, &[7; 32], "admin");
+        // The flag that says a signature follows.
+        let flag = 1 + 4 + "admin".len() + 4 + "ssh-connection".len() + 4 + "publickey".len();
+        assert_eq!(probe.request[flag], 1);
+        probe.request[flag] = 0;
+        let refused = probe.verify("admin").unwrap_err();
+        assert!(refused.to_string().contains("not a login"));
+    }
+
+    #[test]
+    fn a_signature_opens_one_login() {
+        // The user who runs the test, with a home and a shell that exist.
+        let user = User::from_uid(nix::unistd::getuid()).unwrap().unwrap();
+        let root = TempDir::new().unwrap();
+        let keys = root.path().join("keys");
+        let key = new_key(Algorithm::Ed25519);
+        fs::write(&keys, key.public_key().to_openssh().unwrap()).unwrap();
+        let mut policy = policy();
+        policy.keys_files = vec![keys.to_str().unwrap().to_string()];
+        policy.strict_modes = false;
+        policy.shell = Some("/bin/sh".into());
+        let mut used = UsedSessions::default();
+        let mut login = |key: &russh::keys::PrivateKey, session: u8| {
+            policy.check_login(
+                &user.name,
+                &proof(key, &[session; 32], &user.name),
+                &mut used,
+            )
+        };
+        assert_eq!(login(&key, 1).unwrap().uid, user.uid);
+        let again = login(&key, 1).unwrap_err();
+        assert!(again.to_string().contains("before"), "{again:#}");
+        assert!(login(&key, 2).is_ok());
+        // A stranger's own signature is good, and nobody approved the key.
+        assert!(login(&new_key(Algorithm::Ed25519), 3).is_err());
+        assert!(login(&key, 3).is_ok());
+    }
+
+    #[test]
+    fn used_sessions_are_bounded() {
+        let mut used = UsedSessions::default();
+        for index in 0..=MAX_SESSIONS as u32 {
+            used.claim(&index.to_be_bytes()).unwrap();
+        }
+        assert_eq!(used.known.len(), MAX_SESSIONS);
+        assert_eq!(used.order.len(), MAX_SESSIONS);
+        assert!(used.claim(&1_u32.to_be_bytes()).is_err());
+        assert!(used.claim(&0_u32.to_be_bytes()).is_ok());
     }
 
     #[test]

@@ -783,6 +783,9 @@ struct ClientHandler {
     login: Option<Arc<Login>>,
     /// The user whose signature was verified last.
     accepted_user: Option<String>,
+    /// What that user signed, for the executor to verify again.
+    #[cfg(unix)]
+    proof: Option<crate::executor::LoginProof>,
     peer: Option<SocketAddr>,
     preauth: PreauthContext,
     pending_channels: HashMap<ChannelId, PendingChannel>,
@@ -794,6 +797,8 @@ impl ClientHandler {
         Self {
             login: state.own_login.clone(),
             accepted_user: None,
+            #[cfg(unix)]
+            proof: None,
             state,
             peer,
             preauth,
@@ -931,6 +936,24 @@ impl server::Handler for ClientHandler {
         self.authorize_key(user, public_key).await
     }
 
+    #[cfg(unix)]
+    async fn auth_publickey_proof(
+        &mut self,
+        session_id: &[u8],
+        request: &[u8],
+        signature: &[u8],
+    ) -> Result<(), Self::Error> {
+        self.proof = self
+            .state
+            .manages_accounts()
+            .then(|| crate::executor::LoginProof {
+                session_id: session_id.to_vec(),
+                request: request.to_vec(),
+                signature: signature.to_vec(),
+            });
+        Ok(())
+    }
+
     async fn auth_publickey(
         &mut self,
         user: &str,
@@ -956,7 +979,8 @@ impl server::Handler for ClientHandler {
                 .accepted_user
                 .take()
                 .context("a login without a verified user")?;
-            let opened = self.state.executor.open_login(&username).await?;
+            let proof = self.proof.take().context("a login without a signature")?;
+            let opened = self.state.executor.open_login(&username, proof).await?;
             self.login = Some(Arc::new(Login {
                 username,
                 home_dir: opened.home_dir,
@@ -1193,21 +1217,15 @@ impl server::Handler for ClientHandler {
         }
 
         let bind_host = if self.state.config.gateway_ports {
-            if address.is_empty() {
-                "0.0.0.0"
-            } else {
-                address
-            }
+            address
         } else {
-            "127.0.0.1"
+            // Whatever the client asked for, as OpenSSH does.
+            "localhost"
         };
 
         let requested_port = u16::try_from(*port).context("invalid tcpip-forward port")?;
-        let connected_address = if address.is_empty() {
-            bind_host.to_string()
-        } else {
-            address.to_string()
-        };
+        // The client finds its forward by the address it sent.
+        let connected_address = address.to_string();
         let key = ForwardKey {
             address: address.to_string(),
             port: u32::from(requested_port),
@@ -1712,7 +1730,7 @@ fn login_user_matches_daemon(requested_user: &str, daemon_username: &str) -> boo
     requested_user == daemon_username
 }
 
-fn is_user_key_algorithm_allowed(algorithm: &ssh_key::Algorithm) -> bool {
+pub(crate) fn is_user_key_algorithm_allowed(algorithm: &ssh_key::Algorithm) -> bool {
     matches!(
         algorithm,
         ssh_key::Algorithm::Ed25519
