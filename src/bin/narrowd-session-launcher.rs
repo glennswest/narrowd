@@ -130,7 +130,7 @@ PermitExec yes
 Subsystem sftp internal-sftp
 AllowTcpForwarding yes
 AllowRemoteForwarding yes
-GatewayPorts yes
+GatewayPorts no
 
 # Public exposure hardening defaults
 MaxUnauthConnectionsGlobal 16

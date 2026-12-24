@@ -1217,21 +1217,15 @@ impl server::Handler for ClientHandler {
         }
 
         let bind_host = if self.state.config.gateway_ports {
-            if address.is_empty() {
-                "0.0.0.0"
-            } else {
-                address
-            }
+            address
         } else {
-            "127.0.0.1"
+            // Whatever the client asked for, as OpenSSH does.
+            "localhost"
         };
 
         let requested_port = u16::try_from(*port).context("invalid tcpip-forward port")?;
-        let connected_address = if address.is_empty() {
-            bind_host.to_string()
-        } else {
-            address.to_string()
-        };
+        // The client finds its forward by the address it sent.
+        let connected_address = address.to_string();
         let key = ForwardKey {
             address: address.to_string(),
             port: u32::from(requested_port),

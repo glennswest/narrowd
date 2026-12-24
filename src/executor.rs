@@ -170,6 +170,57 @@ impl ExecutorHello {
     }
 }
 
+/// What a remote forward listens on. `localhost` is every loopback address and an
+/// empty address, or `*`, every address there is (RFC 4254 section 7.1), so that
+/// takes one socket for IPv4 and one for IPv6.
+struct ForwardListener {
+    first: TcpListener,
+    second: Option<TcpListener>,
+}
+
+impl ForwardListener {
+    async fn bind(address: &str, port: u16) -> std::io::Result<Self> {
+        let (first, second) = match address {
+            "localhost" => ("127.0.0.1", Some(std::net::Ipv6Addr::LOCALHOST)),
+            "" | "*" => ("0.0.0.0", Some(std::net::Ipv6Addr::UNSPECIFIED)),
+            address => (address, None),
+        };
+        let first = TcpListener::bind((first, port)).await?;
+        let port = first.local_addr()?.port();
+        // The system may have no IPv6.
+        let second = second.and_then(|address| {
+            bind_ipv6_only(address, port)
+                .inspect_err(|err| debug!("no remote forward on [{address}]:{port}: {err}"))
+                .ok()
+        });
+        Ok(Self { first, second })
+    }
+
+    fn port(&self) -> std::io::Result<u16> {
+        Ok(self.first.local_addr()?.port())
+    }
+
+    async fn accept(&self) -> std::io::Result<(TcpStream, std::net::SocketAddr)> {
+        match &self.second {
+            None => self.first.accept().await,
+            Some(second) => tokio::select! {
+                accepted = self.first.accept() => accepted,
+                accepted = second.accept() => accepted,
+            },
+        }
+    }
+}
+
+/// Without this option the socket for `::` takes the IPv4 addresses as well.
+fn bind_ipv6_only(address: std::net::Ipv6Addr, port: u16) -> std::io::Result<TcpListener> {
+    let socket = tokio::net::TcpSocket::new_v6()?;
+    #[cfg(unix)]
+    nix::sys::socket::setsockopt(&socket, nix::sys::socket::sockopt::Ipv6V6Only, &true)?;
+    socket.set_reuseaddr(true)?;
+    socket.bind((address, port).into())?;
+    socket.listen(128)
+}
+
 pub struct StartedRemoteForward {
     pub token: u64,
     pub bound_port: u32,
@@ -1113,13 +1164,12 @@ impl ExecutorState {
         bind_port: u16,
     ) -> Result<u16> {
         self.hello()?;
-        let listener = TcpListener::bind((bind_address.as_str(), bind_port))
+        let listener = ForwardListener::bind(&bind_address, bind_port)
             .await
             .with_context(|| format!("failed to bind remote forward {bind_address}:{bind_port}"))?;
         let bound_port = listener
-            .local_addr()
-            .context("failed to inspect remote-forward listener address")?
-            .port();
+            .port()
+            .context("failed to inspect remote-forward listener address")?;
         let writer = Arc::clone(&self.writer);
 
         let task = tokio::spawn(async move {
@@ -1440,13 +1490,12 @@ impl ExecutorClient {
             .inner
             .next_forward_token
             .fetch_add(1, Ordering::Relaxed);
-        let listener = TcpListener::bind((bind_address.as_str(), bind_port))
+        let listener = ForwardListener::bind(&bind_address, bind_port)
             .await
             .with_context(|| format!("failed to bind remote forward {bind_address}:{bind_port}"))?;
         let bound_port = listener
-            .local_addr()
-            .context("failed to inspect remote-forward listener address")?
-            .port();
+            .port()
+            .context("failed to inspect remote-forward listener address")?;
 
         let reg = RemoteForwardRegistration {
             session_handle,
@@ -2798,5 +2847,29 @@ mod windows_tests {
         assert_eq!(exit_status, Some(0));
         assert_eq!(String::from_utf8(stdout).unwrap(), "executor-ok\r\n");
         assert!(stderr.is_empty(), "unexpected stderr: {stderr:?}");
+    }
+
+    #[tokio::test]
+    async fn localhost_is_both_loopback_addresses() {
+        let listener = ForwardListener::bind("localhost", 0).await.unwrap();
+        let port = listener.port().unwrap();
+        let accepting = tokio::spawn(async move {
+            for _ in 0..2 {
+                let (_, from) = listener.accept().await.unwrap();
+                assert!(from.ip().is_loopback());
+            }
+        });
+        TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+        TcpStream::connect(("::1", port)).await.unwrap();
+        accepting.await.unwrap();
+
+        let one = ForwardListener::bind("127.0.0.1", 0).await.unwrap();
+        let port = one.port().unwrap();
+        assert!(TcpStream::connect(("::1", port)).await.is_err());
+        let all = ForwardListener::bind("", 0).await.unwrap();
+        let port = all.port().unwrap();
+        for address in ["127.0.0.1", "::1"] {
+            TcpStream::connect((address, port)).await.unwrap();
+        }
     }
 }
