@@ -243,9 +243,9 @@ impl AccountPolicy {
             None if user.shell.as_os_str().is_empty() => PathBuf::from("/bin/sh"),
             None => user.shell,
         };
-        if !fs::metadata(&shell)
-            .is_ok_and(|file| file.is_file() && file.permissions().mode() & 0o111 != 0)
-        {
+        let can_run = fs::metadata(&shell)
+            .is_ok_and(|file| file.is_file() && file.permissions().mode() & 0o111 != 0);
+        if !only_sftp && !can_run {
             bail!("the shell {} cannot be run", shell.display());
         }
         if !user.uid.is_root() && Path::new("/etc/nologin").exists() {
