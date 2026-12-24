@@ -783,7 +783,10 @@ impl ClientHandler {
             if let Some(reason) = self.state.executor.check_key(user, key).await? {
                 self.record_auth_failure(
                     "auth-reject-account",
-                    &format!("user {}: {reason}", user.escape_debug()),
+                    &format!(
+                        "user {}: {reason}",
+                        user.chars().take(64).collect::<String>().escape_debug()
+                    ),
                 );
                 return Ok(Auth::reject());
             }

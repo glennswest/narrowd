@@ -5,6 +5,7 @@
 
 use std::fs::{self, File, OpenOptions};
 use std::io::{ErrorKind, Read};
+use std::os::fd::AsRawFd;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -111,10 +112,11 @@ impl AccountPolicy {
     }
 
     fn read_keys(&self, path: &Path, account: &Account) -> Result<Option<String>> {
-        // Not blocked by a FIFO that a user put there.
-        let mut file = match OpenOptions::new()
+        // This is root, and a user can put a link to any device there. Opening some
+        // of them has an effect, so look at the file before it is really opened.
+        let found = match OpenOptions::new()
             .read(true)
-            .custom_flags((OFlag::O_NONBLOCK | OFlag::O_NOCTTY).bits())
+            .custom_flags(OFlag::O_PATH.bits())
             .open(path)
         {
             Ok(file) => file,
@@ -123,9 +125,11 @@ impl AccountPolicy {
             }
             Err(err) => return Err(err.into()),
         };
-        if !file.metadata()?.is_file() {
+        if !found.metadata()?.is_file() {
             bail!("not a regular file");
         }
+        let mut file = File::open(format!("/proc/self/fd/{}", found.as_raw_fd()))
+            .context("cannot open the file that was checked")?;
         if self.strict_modes {
             check_modes(&file, path, account)?;
         }
@@ -335,6 +339,10 @@ mod tests {
         );
         nix::unistd::mkfifo(&path, nix::sys::stat::Mode::S_IRUSR).unwrap();
         assert!(policy().read_keys(&path, &admin).is_err());
+        fs::remove_file(&path).unwrap();
+        std::os::unix::fs::symlink("/dev/null", &path).unwrap();
+        let refused = policy().read_keys(&path, &admin).unwrap_err();
+        assert!(refused.to_string().contains("not a regular file"));
         fs::remove_file(&path).unwrap();
         fs::write(&path, "x".repeat(5000)).unwrap();
         mode(&path, 0o600);

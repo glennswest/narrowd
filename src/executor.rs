@@ -537,6 +537,10 @@ impl ExecutorClient {
 
     /// The reason of a refusal, for the log.
     pub async fn check_key(&self, user: &str, key: Vec<u8>) -> Result<Option<String>> {
+        // Both come from a client that has not logged in. No real one is as long.
+        if user.len() > 256 || key.len() > 8192 {
+            return Ok(Some("user name or key too long".to_string()));
+        }
         let request_id = self.inner.next_request_id();
         let request = ExecutorRequest::CheckKey {
             request_id,
@@ -1231,6 +1235,10 @@ impl ControlReader {
 impl ControlWriter {
     fn send<T: Serialize>(&mut self, message: &T, attached_fd: Option<OwnedFd>) -> Result<()> {
         let payload = encode_message(message, "failed to encode executor control message")?;
+        // The other side would get a part of it, and end.
+        if payload.len() > MAX_CONTROL_MESSAGE_SIZE {
+            anyhow::bail!("executor control message of {} bytes is too long", payload.len());
+        }
         let iov = [IoSlice::new(&payload)];
 
         if let Some(fd) = attached_fd {
@@ -2633,6 +2641,29 @@ mod windows_tests {
                 .any(|message| matches!(message, ProcessOutput::ExitStatus(0))),
             "expected PTY process to report exit status 0, got {outputs:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn long_names_and_keys_do_not_reach_the_executor() {
+        // This client has no executor, so a request that is sent fails.
+        let client = ExecutorClient::inert_for_tests().unwrap();
+        for (user, key) in [("a".repeat(100_000), 32), ("admin".to_string(), 100_000)] {
+            let refused = client.check_key(&user, vec![0; key]).await.unwrap();
+            assert!(refused.unwrap().contains("too long"));
+        }
+        assert!(client.check_key("admin", vec![0; 32]).await.is_err());
+
+        let (sender, _receiver) = socketpair(
+            AddressFamily::Unix,
+            SockType::SeqPacket,
+            None,
+            SockFlag::empty(),
+        )
+        .unwrap();
+        let mut writer = ControlWriter { fd: sender };
+        let long = "a".repeat(MAX_CONTROL_MESSAGE_SIZE);
+        let refused = writer.send(&long, None).unwrap_err();
+        assert!(refused.to_string().contains("too long"));
     }
 
     #[tokio::test]
