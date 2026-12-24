@@ -1237,7 +1237,10 @@ impl ControlWriter {
         let payload = encode_message(message, "failed to encode executor control message")?;
         // The other side would get a part of it, and end.
         if payload.len() > MAX_CONTROL_MESSAGE_SIZE {
-            anyhow::bail!("executor control message of {} bytes is too long", payload.len());
+            anyhow::bail!(
+                "executor control message of {} bytes is too long",
+                payload.len()
+            );
         }
         let iov = [IoSlice::new(&payload)];
 
