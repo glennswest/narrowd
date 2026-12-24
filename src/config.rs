@@ -7,6 +7,9 @@ use log::LevelFilter;
 use serde::{Deserialize, Serialize};
 
 use crate::admission::PenaltyPolicy;
+#[cfg(unix)]
+use crate::rules::MatchBlock;
+use crate::rules::{Limits, forwarding};
 
 pub const SAMPLE_CONFIG: &str = "\
 # narrowd sample config
@@ -185,6 +188,7 @@ pub struct AppConfig {
     pub port: u16,
     /// Those that exist are used. The first is made if none can be used.
     pub host_keys: Vec<PathBuf>,
+    pub host_certificates: Vec<PathBuf>,
     /// The keys of the daemon's own user, unless `accounts` is set.
     pub authorized_keys_file: PathBuf,
     /// Set for root: every local user can log in, as with OpenSSH.
@@ -197,6 +201,7 @@ pub struct AppConfig {
     pub sftp_enabled: bool,
     pub allow_tcp_forwarding: bool,
     pub allow_remote_forwarding: bool,
+    pub allow_agent_forwarding: bool,
     pub gateway_ports: bool,
     pub max_unauth_connections_global: usize,
     pub max_unauth_connections_per_ip: usize,
@@ -218,6 +223,8 @@ pub struct AppConfig {
     /// All that the daemon says about itself: `SSH-2.0-` and this.
     pub server_version: String,
     pub inactivity_timeout: Duration,
+    /// How long a session waits for a client that lost its connection. 0: not at all.
+    pub session_resume_time: Duration,
     pub keepalive_interval: Duration,
     pub keepalive_max: usize,
     pub channel_buffer_size: usize,
@@ -269,12 +276,12 @@ impl AppConfig {
             listen_address: "0.0.0.0".to_string(),
             port: 2222,
             host_keys,
+            host_certificates: Vec::new(),
             #[cfg(unix)]
             accounts: root.then(|| crate::executor::AccountPolicy {
-                keys_files: crate::executor::DEFAULT_KEYS_FILES
-                    .map(String::from)
-                    .to_vec(),
-                allow_users: Vec::new(),
+                rules: crate::rules::Rules::default(),
+                blocks: Vec::new(),
+                limits: Limits::default(),
                 strict_modes: true,
                 max_size: 0,
                 max_entries: 0,
@@ -292,6 +299,7 @@ impl AppConfig {
             sftp_enabled: true,
             allow_tcp_forwarding: true,
             allow_remote_forwarding: true,
+            allow_agent_forwarding: true,
             gateway_ports: false,
             max_unauth_connections_global: 16,
             max_unauth_connections_per_ip: 3,
@@ -310,6 +318,7 @@ impl AppConfig {
             penalties: PenaltyPolicy::default(),
             server_version: "ssh".to_string(),
             inactivity_timeout: Duration::from_secs(15 * 60),
+            session_resume_time: Duration::from_secs(60 * 60),
             keepalive_interval: Duration::from_secs(30),
             keepalive_max: 3,
             channel_buffer_size: 32,
@@ -341,7 +350,7 @@ impl AppConfig {
         let mut host_keys = Vec::new();
         for (idx, raw_line) in text.lines().enumerate() {
             let line_number = idx + 1;
-            let line = raw_line.split('#').next().unwrap_or("").trim();
+            let line = without_comment(raw_line).trim();
             if line.is_empty() {
                 continue;
             }
@@ -349,11 +358,39 @@ impl AppConfig {
             let mut parts = line.split_whitespace();
             let key = parts.next().unwrap_or_default();
             let values = parts.collect::<Vec<_>>();
+            let rest = line[key.len()..].trim();
             if values.is_empty() {
                 bail!("missing value for directive {key} on line {line_number}");
             }
 
-            match key.to_ascii_lowercase().as_str() {
+            let name = key.to_ascii_lowercase();
+            #[cfg(unix)]
+            if name == "match" {
+                let accounts = self.accounts.as_mut().with_context(|| {
+                    format!("Match on line {line_number} needs a daemon that root started")
+                })?;
+                let block = MatchBlock::parse(&values)
+                    .with_context(|| format!("invalid Match on line {line_number}"))?;
+                accounts.blocks.push(block);
+                continue;
+            }
+            #[cfg(unix)]
+            if let Some(block) = self
+                .accounts
+                .as_mut()
+                .and_then(|accounts| accounts.blocks.last_mut())
+            {
+                let known = block
+                    .rules
+                    .set(&name, rest, &values)
+                    .with_context(|| format!("invalid {key} on line {line_number}"))?;
+                if !known {
+                    bail!("{key} on line {line_number} cannot be in a Match block");
+                }
+                continue;
+            }
+
+            match name.as_str() {
                 "port" => {
                     self.port = values[0]
                         .parse::<u16>()
@@ -365,31 +402,21 @@ impl AppConfig {
                 "hostkey" => {
                     host_keys.push(resolve_config_path(&values.join(" "), base_dir)?);
                 }
+                "hostcertificate" => {
+                    self.host_certificates
+                        .push(resolve_config_path(&values.join(" "), base_dir)?);
+                }
                 "authorizedkeysfile" => {
                     #[cfg(unix)]
                     if let Some(accounts) = &mut self.accounts {
-                        accounts.keys_files = values.iter().map(ToString::to_string).collect();
+                        accounts.rules.set(&name, rest, &values)?;
                         continue;
                     }
                     self.authorized_keys_file = resolve_config_path(&values.join(" "), base_dir)?;
                 }
-                "allowusers" => {
-                    // A pattern that is not understood must not let anybody in.
-                    if let Some(user) = values
-                        .iter()
-                        .find(|user| user.contains(['*', '?', '!', '@']))
-                    {
-                        bail!(
-                            "AllowUsers takes names and no pattern such as {user} on line {line_number}"
-                        );
-                    }
-                    #[cfg(unix)]
-                    if let Some(accounts) = &mut self.accounts {
-                        accounts
-                            .allow_users
-                            .extend(values.iter().map(ToString::to_string));
-                    }
-                }
+                // One user's daemon lets nobody else in.
+                #[cfg(unix)]
+                "allowusers" if self.accounts.is_none() => {}
                 "strictmodes" => {
                     let _strict = parse_bool(values[0])
                         .with_context(|| format!("invalid StrictModes on line {line_number}"))?;
@@ -427,13 +454,19 @@ impl AppConfig {
                     }
                 }
                 "allowtcpforwarding" => {
-                    self.allow_tcp_forwarding = parse_bool(values[0]).with_context(|| {
-                        format!("invalid AllowTcpForwarding on line {line_number}")
-                    })?;
+                    (self.allow_tcp_forwarding, self.allow_remote_forwarding) =
+                        forwarding(values[0]).with_context(|| {
+                            format!("invalid AllowTcpForwarding on line {line_number}")
+                        })?;
                 }
                 "allowremoteforwarding" => {
                     self.allow_remote_forwarding = parse_bool(values[0]).with_context(|| {
                         format!("invalid AllowRemoteForwarding on line {line_number}")
+                    })?;
+                }
+                "allowagentforwarding" => {
+                    self.allow_agent_forwarding = parse_bool(values[0]).with_context(|| {
+                        format!("invalid AllowAgentForwarding on line {line_number}")
                     })?;
                 }
                 "gatewayports" => {
@@ -543,6 +576,11 @@ impl AppConfig {
                         format!("invalid InactivityTimeout on line {line_number}")
                     })?;
                 }
+                "sessionresumetime" => {
+                    self.session_resume_time = parse_duration(values[0]).with_context(|| {
+                        format!("invalid SessionResumeTime on line {line_number}")
+                    })?;
+                }
                 "keepaliveinterval" => {
                     self.keepalive_interval = parse_duration(values[0]).with_context(|| {
                         format!("invalid KeepaliveInterval on line {line_number}")
@@ -611,12 +649,22 @@ impl AppConfig {
                         bail!("PasswordAuthentication yes is unsupported");
                     }
                 }
-                "permitopen" => {}
                 "loglevel" => {
                     self.log_level = LogLevel::parse(values[0])
                         .with_context(|| format!("invalid LogLevel on line {line_number}"))?;
                 }
-                other => bail!("unsupported directive {other} on line {line_number}"),
+                other => {
+                    #[cfg(unix)]
+                    if let Some(accounts) = &mut self.accounts
+                        && accounts
+                            .rules
+                            .set(other, rest, &values)
+                            .with_context(|| format!("invalid {key} on line {line_number}"))?
+                    {
+                        continue;
+                    }
+                    bail!("unsupported directive {other} on line {line_number}")
+                }
             }
         }
 
@@ -628,6 +676,20 @@ impl AppConfig {
 }
 
 impl AppConfig {
+    /// What a login may do where no rule for it says something else.
+    pub fn limits(&self) -> Limits {
+        Limits {
+            tty: self.permit_tty,
+            exec: self.permit_exec,
+            sftp: self.sftp_enabled,
+            local_forwarding: self.allow_tcp_forwarding,
+            remote_forwarding: self.allow_remote_forwarding,
+            agent: self.allow_agent_forwarding,
+            gateway_ports: self.gateway_ports,
+            ..Limits::default()
+        }
+    }
+
     /// `full`, or `begin:rate:full` as in OpenSSH.
     fn parse_max_startups(&mut self, value: &str) -> Result<()> {
         let numbers = value
@@ -692,15 +754,14 @@ impl AppConfig {
         for key in &self.host_keys {
             add("HostKey", key.display().to_string());
         }
+        for certificate in &self.host_certificates {
+            add("HostCertificate", certificate.display().to_string());
+        }
         #[cfg(unix)]
         let accounts = self.accounts.as_ref();
         #[cfg(unix)]
         if let Some(accounts) = accounts {
-            add("AuthorizedKeysFile", accounts.keys_files.join(" "));
             add("StrictModes", yes(accounts.strict_modes));
-            if !accounts.allow_users.is_empty() {
-                add("AllowUsers", accounts.allow_users.join(" "));
-            }
             if let Some(shell) = &accounts.shell {
                 add("Shell", shell.display().to_string());
             }
@@ -724,6 +785,7 @@ impl AppConfig {
         add("SftpEnabled", yes(self.sftp_enabled));
         add("AllowTcpForwarding", yes(self.allow_tcp_forwarding));
         add("AllowRemoteForwarding", yes(self.allow_remote_forwarding));
+        add("AllowAgentForwarding", yes(self.allow_agent_forwarding));
         add("GatewayPorts", yes(self.gateway_ports));
         let full = self.max_unauth_connections_global;
         let startups = if self.startups_begin < full {
@@ -766,6 +828,7 @@ impl AppConfig {
             ("KexStartTimeout", self.kex_start_timeout),
             ("AuthRejectionTime", self.auth_rejection_time),
             ("InactivityTimeout", self.inactivity_timeout),
+            ("SessionResumeTime", self.session_resume_time),
             ("KeepaliveInterval", self.keepalive_interval),
             (
                 "AuthorizedKeysReloadInterval",
@@ -801,8 +864,37 @@ impl AppConfig {
         add("ServerVersion", self.server_version.clone());
         add("NoDelay", yes(self.nodelay));
         add("LogLevel", self.log_level.to_string());
+        #[cfg(unix)]
+        if let Some(accounts) = accounts {
+            let mut rules = accounts.rules.clone();
+            rules.keys_files.get_or_insert_with(|| {
+                crate::executor::DEFAULT_KEYS_FILES
+                    .map(String::from)
+                    .to_vec()
+            });
+            lines.extend(rules.describe());
+            // Last, because a block goes on to the next one.
+            for block in &accounts.blocks {
+                lines.extend(block.describe());
+            }
+        }
         lines.join("\n") + "\n"
     }
+}
+
+/// A `#` starts a comment at the start of a line or after a space, outside of
+/// quotes, so that a command can have one.
+fn without_comment(line: &str) -> &str {
+    let (mut quoted, mut after_space) = (false, true);
+    for (index, letter) in line.char_indices() {
+        match letter {
+            '"' => quoted = !quoted,
+            '#' if after_space && !quoted => return &line[..index],
+            _ => {}
+        }
+        after_space = letter.is_whitespace();
+    }
+    line
 }
 
 fn parse_bool(input: &str) -> Result<bool> {
@@ -985,6 +1077,58 @@ mod tests {
             again.apply_text(text, Path::new("/")).unwrap();
             assert_eq!(again.describe() == described, text == described);
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn match_blocks_take_the_settings_after_them() {
+        let config = |text: &str| {
+            let mut config = AppConfig::defaults().unwrap();
+            config.accounts = Some(crate::executor::AccountPolicy {
+                rules: crate::rules::Rules::default(),
+                blocks: Vec::new(),
+                limits: Limits::default(),
+                strict_modes: true,
+                max_size: 0,
+                max_entries: 0,
+                shell: None,
+            });
+            config.apply_text(text, Path::new("/")).map(|()| config)
+        };
+        let text = "AllowGroups wheel # admins\nPermitRootLogin no\nPermitTTY no\n\
+            Match User backup,sftp Address 10.0.0.0/8\n    PermitTTY yes\n\
+            ForceCommand echo \"a # b\" c#d # e\nMatch all\nPermitOpen none\n";
+        let config_read = config(text).unwrap();
+        assert!(!config_read.permit_tty);
+        let described = config_read.describe();
+        for line in [
+            "AllowGroups wheel",
+            "PermitRootLogin no",
+            "PermitTTY no",
+            "Match User backup,sftp Address 10.0.0.0/8",
+            "    PermitTTY yes",
+            "    ForceCommand echo \"a # b\" c#d",
+            "Match all",
+            "    PermitOpen none",
+        ] {
+            assert!(described.lines().any(|found| found == line), "{line}");
+        }
+        assert_eq!(config(&described).unwrap().describe(), described);
+        for bad in [
+            "Match Host a",
+            "Match all\nPort 22",
+            "PermitRootLogin maybe",
+            "AllowTcpForwarding maybe",
+            "Banner none",
+        ] {
+            assert!(config(bad).is_err(), "{bad}");
+        }
+        // One user's daemon has no rules for others.
+        let mut own = AppConfig::defaults().unwrap();
+        own.accounts = None;
+        assert!(own.apply_text("Match all\n", Path::new("/")).is_err());
+        assert!(own.apply_text("ForceCommand ls\n", Path::new("/")).is_err());
+        assert!(own.apply_text("AllowUsers me\n", Path::new("/")).is_ok());
     }
 
     #[test]

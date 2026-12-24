@@ -3,6 +3,7 @@ use std::ffi::OsString;
 use std::io::{Read, Write};
 #[cfg(unix)]
 use std::mem::MaybeUninit;
+use std::net::IpAddr;
 use std::path::PathBuf;
 use std::process::Stdio;
 #[cfg(unix)]
@@ -52,10 +53,11 @@ use tokio::process::{ChildStdin, Command};
 use tokio::sync::{mpsc, oneshot};
 
 #[cfg(unix)]
-use crate::accounts::UsedSessions;
-#[cfg(unix)]
 pub use crate::accounts::{AccountPolicy, DEFAULT_KEYS_FILES, LoginProof, become_user};
+#[cfg(unix)]
+use crate::accounts::{Approved, UsedSessions};
 use crate::config::ExecMode;
+use crate::rules::Limits;
 use crate::sftp::LocalSftp;
 
 /// On Unix the executor runs in a separate process and communicates via a Unix
@@ -99,6 +101,8 @@ pub struct ProcessRequest {
     pub pty: Option<SerializablePtyRequest>,
     pub env: BTreeMap<String, String>,
     pub command: Option<String>,
+    /// The token of the socket that leads to the client's agent.
+    pub agent: Option<u64>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -157,9 +161,30 @@ struct ExecutorHello {
     exec_mode: ExecMode,
     /// Start an interactive shell as a login shell.
     login_shell: bool,
+    limits: Limits,
+    /// Always set for the login's processes, whatever a request says.
+    #[serde(default)]
+    env: BTreeMap<String, String>,
 }
 
 impl ExecutorHello {
+    /// Refuse a process that this login may not start, and keep its limits.
+    fn admit(&self, request: &mut ProcessRequest) -> Result<()> {
+        // The process that asks reads the network. With another variable, such as
+        // one of the dynamic linker, a forced command would be no limit.
+        if self.limits.command.is_some() {
+            request
+                .env
+                .retain(|name, _| is_env_allowed(name) || is_env_of_connection(name));
+        }
+        request.env.extend(self.env.clone());
+        self.limits.apply(
+            request.pty.is_some(),
+            &mut request.command,
+            &mut request.env,
+        )
+    }
+
     /// `-l` is an error for some other programs that are used as a shell.
     fn starts_login_shell(&self) -> bool {
         self.login_shell
@@ -168,6 +193,15 @@ impl ExecutorHello {
                 Some("ash" | "bash" | "brush" | "dash" | "fish" | "ksh" | "sh" | "zsh")
             )
     }
+}
+
+/// What a client may set.
+pub(crate) fn is_env_allowed(name: &str) -> bool {
+    matches!(name, "TERM" | "COLORTERM" | "LANG" | "TZ") || name.starts_with("LC_")
+}
+
+fn is_env_of_connection(name: &str) -> bool {
+    matches!(name, "SSH_CONNECTION" | "SSH_CLIENT")
 }
 
 /// What a remote forward listens on. `localhost` is every loopback address and an
@@ -238,11 +272,13 @@ enum ExecutorRequest {
     CheckKey {
         request_id: u64,
         user: String,
+        peer: IpAddr,
         key: Vec<u8>,
     },
     OpenLogin {
         request_id: u64,
         user: String,
+        peer: IpAddr,
         proof: LoginProof,
     },
     StartProcess {
@@ -264,6 +300,16 @@ enum ExecutorRequest {
         bind_port: u16,
     },
     CancelRemoteForward {
+        request_id: u64,
+        token: u64,
+    },
+    /// Make a socket for the client's agent. Its connections come back like those
+    /// of a remote forward.
+    StartAgent {
+        request_id: u64,
+        token: u64,
+    },
+    CancelAgent {
         request_id: u64,
         token: u64,
     },
@@ -297,6 +343,7 @@ enum ResponseDetail {
     Login {
         home_dir: PathBuf,
         shell: PathBuf,
+        limits: Limits,
     },
 }
 
@@ -306,6 +353,7 @@ pub struct OpenedLogin {
     pub executor: ExecutorClient,
     pub home_dir: PathBuf,
     pub shell: PathBuf,
+    pub limits: Limits,
 }
 
 #[cfg(unix)]
@@ -336,9 +384,69 @@ struct RemoteForwardEvent {
 struct ExecutorState {
     writer: Arc<Mutex<ControlWriter>>,
     hello: Option<ExecutorHello>,
-    accounts: Option<AccountPolicy>,
-    used_sessions: UsedSessions,
+    accounts: Option<Arc<AccountPolicy>>,
+    used_sessions: Arc<Mutex<UsedSessions>>,
     remote_forwards: HashMap<u64, tokio::task::JoinHandle<()>>,
+    agents: HashMap<u64, AgentSocket>,
+}
+
+/// A socket in a directory of the user's own, for `SSH_AUTH_SOCK`.
+#[cfg(unix)]
+struct AgentSocket {
+    path: PathBuf,
+    task: tokio::task::JoinHandle<()>,
+}
+
+#[cfg(unix)]
+impl AgentSocket {
+    fn start(token: u64, writer: Arc<Mutex<ControlWriter>>) -> Result<Self> {
+        use std::os::unix::fs::DirBuilderExt;
+        let mut name = [0; 8];
+        getrandom::fill(&mut name).context("no random numbers")?;
+        let directory = PathBuf::from(format!("/tmp/ssh-{:016x}", u64::from_ne_bytes(name)));
+        // Fails if there is anything of that name.
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&directory)
+            .with_context(|| directory.display().to_string())?;
+        let path = directory.join("agent");
+        let listener = match tokio::net::UnixListener::bind(&path) {
+            Ok(listener) => listener,
+            Err(err) => {
+                let _ = std::fs::remove_dir(&directory);
+                return Err(err).with_context(|| path.display().to_string());
+            }
+        };
+        let task = tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                let Ok(stream) = stream.into_std() else {
+                    continue;
+                };
+                let event = ExecutorResponse::RemoteForwardIncoming {
+                    token,
+                    originator_address: String::new(),
+                    originator_port: 0,
+                };
+                let sent = writer.lock().unwrap().send(&event, Some(stream.into()));
+                if let Err(err) = sent {
+                    debug!("cannot pass on a connection to the agent: {err:#}");
+                    break;
+                }
+            }
+        });
+        Ok(Self { path, task })
+    }
+}
+
+#[cfg(unix)]
+impl Drop for AgentSocket {
+    fn drop(&mut self) {
+        self.task.abort();
+        let _ = std::fs::remove_file(&self.path);
+        if let Some(directory) = self.path.parent() {
+            let _ = std::fs::remove_dir(directory);
+        }
+    }
 }
 
 // ─── Unix executor entry point (child process) ───────────────────────────────
@@ -384,8 +492,9 @@ pub async fn run_from_control_stdin() -> Result<()> {
         writer,
         hello: None,
         accounts: None,
-        used_sessions: UsedSessions::default(),
+        used_sessions: Arc::default(),
         remote_forwards: HashMap::new(),
+        agents: HashMap::new(),
     };
 
     while let Some((request, attached_fd)) = request_rx.recv().await {
@@ -394,24 +503,51 @@ pub async fn run_from_control_stdin() -> Result<()> {
             ExecutorRequest::CheckKey {
                 request_id,
                 user,
+                peer,
                 key,
             } => {
-                let result = state
-                    .accounts()
-                    .and_then(|policy| policy.check_key(&user, &key));
-                state.send_request_result(request_id, result.map(|_| ResponseDetail::Empty))?;
+                let policy = state.accounts()?;
+                let writer = Arc::clone(&state.writer);
+                // This can wait for a command, and others must not wait for that.
+                tokio::spawn(async move {
+                    let result = policy.check_key(&user, peer, &key).await;
+                    let result = result.map(|_| ResponseDetail::Empty);
+                    if let Err(err) = answer_request(&writer, request_id, result) {
+                        debug!("no answer to a key check: {err:#}");
+                    }
+                });
             }
             ExecutorRequest::OpenLogin {
                 request_id,
                 user,
+                peer,
                 proof,
-            } => match state.open_login(&user, &proof) {
-                Ok((detail, control)) => state.send_response(
-                    &ExecutorResponse::RequestOk { request_id, detail },
-                    Some(control),
-                )?,
-                Err(err) => state.send_request_result(request_id, Err(err))?,
-            },
+            } => {
+                let policy = state.accounts()?;
+                let used = Arc::clone(&state.used_sessions);
+                let writer = Arc::clone(&state.writer);
+                let exec_mode = state
+                    .hello
+                    .as_ref()
+                    .context("executor received a request before startup completed")?
+                    .exec_mode;
+                tokio::spawn(async move {
+                    let opened = match policy.check_login(&user, peer, &proof, &used).await {
+                        Ok(approved) => open_login(approved, exec_mode),
+                        Err(err) => Err(err),
+                    };
+                    let answered = match opened {
+                        Ok((detail, control)) => writer.lock().unwrap().send(
+                            &ExecutorResponse::RequestOk { request_id, detail },
+                            Some(control),
+                        ),
+                        Err(err) => answer_request(&writer, request_id, Err(err)),
+                    };
+                    if let Err(err) = answered {
+                        debug!("no answer to a login: {err:#}");
+                    }
+                });
+            }
             ExecutorRequest::Hello(hello) => {
                 if state.hello.is_some() {
                     anyhow::bail!("the settings of an executor cannot be changed");
@@ -453,6 +589,14 @@ pub async fn run_from_control_stdin() -> Result<()> {
                 let result = state.cancel_remote_forward(token);
                 state.send_request_result(request_id, result.map(|_| ResponseDetail::Empty))?;
             }
+            ExecutorRequest::StartAgent { request_id, token } => {
+                let result = state.start_agent(token);
+                state.send_request_result(request_id, result.map(|_| ResponseDetail::Empty))?;
+            }
+            ExecutorRequest::CancelAgent { request_id, token } => {
+                state.agents.remove(&token);
+                state.send_request_result(request_id, Ok(ResponseDetail::Empty))?;
+            }
         }
     }
 
@@ -478,8 +622,8 @@ struct ExecutorClientInner {
 #[derive(Clone)]
 struct RemoteForwardRegistration {
     session_handle: server::Handle,
-    connected_address: String,
-    connected_port: u32,
+    /// The address and the port that the client asked for. None is its agent.
+    connected: Option<(String, u32)>,
 }
 
 #[cfg(unix)]
@@ -488,6 +632,7 @@ impl ExecutorClient {
         shell: PathBuf,
         exec_mode: ExecMode,
         home_dir: PathBuf,
+        limits: Limits,
         program_override: Option<OsString>,
     ) -> Result<Self> {
         let (parent_fd, child_fd) = socketpair(
@@ -526,6 +671,8 @@ impl ExecutorClient {
                 shell,
                 exec_mode,
                 login_shell: false,
+                limits,
+                env: BTreeMap::new(),
             }),
             None,
         )?;
@@ -599,7 +746,12 @@ impl ExecutorClient {
     }
 
     /// The reason of a refusal, for the log.
-    pub async fn check_key(&self, user: &str, key: Vec<u8>) -> Result<Option<String>> {
+    pub async fn check_key(
+        &self,
+        user: &str,
+        peer: IpAddr,
+        key: Vec<u8>,
+    ) -> Result<Option<String>> {
         // Both come from a client that has not logged in. No real one is as long.
         if user.len() > 256 || key.len() > 8192 {
             return Ok(Some("user name or key too long".to_string()));
@@ -608,6 +760,7 @@ impl ExecutorClient {
         let request = ExecutorRequest::CheckKey {
             request_id,
             user: user.to_string(),
+            peer,
             key,
         };
         match self.inner.request(request, None).await? {
@@ -619,18 +772,29 @@ impl ExecutorClient {
         }
     }
 
-    pub async fn open_login(&self, user: &str, proof: LoginProof) -> Result<OpenedLogin> {
+    pub async fn open_login(
+        &self,
+        user: &str,
+        peer: IpAddr,
+        proof: LoginProof,
+    ) -> Result<OpenedLogin> {
         let request_id = self.inner.next_request_id();
         let request = ExecutorRequest::OpenLogin {
             request_id,
             user: user.to_string(),
+            peer,
             proof,
         };
         let packet = self.inner.request_packet(request, None).await?;
         match (packet.message, packet.attached_fd) {
             (
                 ExecutorResponse::RequestOk {
-                    detail: ResponseDetail::Login { home_dir, shell },
+                    detail:
+                        ResponseDetail::Login {
+                            home_dir,
+                            shell,
+                            limits,
+                        },
                     ..
                 },
                 Some(control),
@@ -638,6 +802,7 @@ impl ExecutorClient {
                 executor: Self::adopt(control).await?,
                 home_dir,
                 shell,
+                limits,
             }),
             (ExecutorResponse::RequestErr { message, .. }, _) => {
                 Err(anyhow!("no executor for the login: {message}"))
@@ -834,8 +999,7 @@ impl ExecutorClient {
             } => {
                 let registration = RemoteForwardRegistration {
                     session_handle,
-                    connected_address,
-                    connected_port: u32::from(bound_port),
+                    connected: Some((connected_address, u32::from(bound_port))),
                 };
                 self.inner
                     .remote_forwards
@@ -854,6 +1018,42 @@ impl ExecutorClient {
                 "unexpected executor response to remote-forward request: {other:?}"
             )),
         }
+    }
+
+    /// Make a socket that leads to the agent of this client. The answer is its token.
+    pub async fn start_agent(&self, session_handle: server::Handle) -> Result<u64> {
+        let token = self.inner.next_forward_token();
+        // Before the socket is there, so that no connection comes too early.
+        self.redirect_agent(token, session_handle);
+        let request_id = self.inner.next_request_id();
+        let request = ExecutorRequest::StartAgent { request_id, token };
+        match self.inner.request(request, None).await {
+            Ok(ExecutorResponse::RequestOk { .. }) => Ok(token),
+            other => {
+                self.inner.remote_forwards.lock().unwrap().remove(&token);
+                match other? {
+                    ExecutorResponse::RequestErr { message, .. } => Err(anyhow!(message)),
+                    other => Err(anyhow!("unexpected executor response: {other:?}")),
+                }
+            }
+        }
+    }
+
+    /// From now on it leads to the agent of another client.
+    pub fn redirect_agent(&self, token: u64, session_handle: server::Handle) {
+        let registration = RemoteForwardRegistration {
+            session_handle,
+            connected: None,
+        };
+        let mut registrations = self.inner.remote_forwards.lock().unwrap();
+        registrations.insert(token, registration);
+    }
+
+    pub async fn cancel_agent(&self, token: u64) -> Result<()> {
+        self.inner.remote_forwards.lock().unwrap().remove(&token);
+        let request_id = self.inner.next_request_id();
+        let request = ExecutorRequest::CancelAgent { request_id, token };
+        self.inner.request(request, None).await.map(|_| ())
     }
 
     pub async fn cancel_remote_forward(&self, token: u64) -> Result<()> {
@@ -980,6 +1180,110 @@ impl Drop for ExecutorClientInner {
 
 // ─── Unix ExecutorState (runs inside the child executor process) ──────────────
 
+/// Start an executor that becomes the user before it does anything else.
+#[cfg(unix)]
+fn open_login(approved: Approved, exec_mode: ExecMode) -> Result<(ResponseDetail, OwnedFd)> {
+    let Approved {
+        account,
+        limits,
+        chroot,
+    } = approved;
+    let (control, child_fd) = socketpair(
+        AddressFamily::Unix,
+        SockType::SeqPacket,
+        None,
+        SockFlag::empty(),
+    )
+    .context("failed to create the login's control socket")?;
+    set_cloexec(&control)?;
+    set_cloexec(&child_fd)?;
+    let search = if account.uid.is_root() {
+        "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+    } else {
+        "/usr/local/bin:/usr/bin:/bin:/usr/local/sbin:/usr/sbin:/sbin"
+    };
+    // Our `scp` for the old protocol, for a system that has no other.
+    let own = std::env::current_exe()
+        .ok()
+        .and_then(|program| Some(program.parent()?.join("bin")))
+        .filter(|own| own.is_absolute() && own.join("scp").exists())
+        .map_or_else(String::new, |own| format!(":{}", own.display()));
+    // The running program, even when an upgrade has replaced its file: a newer
+    // one may speak another control protocol.
+    let running = PathBuf::from("/proc/self/exe");
+    let program = if running.exists() || running.is_symlink() {
+        running
+    } else {
+        executor_program(None)?.into()
+    };
+    let mut command = Command::new(program);
+    command
+        .arg("--internal-executor")
+        .arg("--internal-user")
+        .arg(&account.name);
+    if let Some(chroot) = &chroot {
+        command.arg("--internal-chroot").arg(chroot);
+    }
+    let mut child = command
+        .env_clear()
+        .env("PATH", format!("{search}{own}"))
+        .current_dir("/")
+        .stdin(Stdio::from(child_fd))
+        .spawn()
+        .context("failed to start the login's executor")?;
+    tokio::spawn(async move {
+        let _ = child.wait().await;
+    });
+    let seen = match &chroot {
+        Some(chroot) => chroot.join(account.home.strip_prefix("/").unwrap_or(&account.home)),
+        None => account.home.clone(),
+    };
+    let home_dir = if seen.is_dir() {
+        account.home.clone()
+    } else {
+        PathBuf::from("/")
+    };
+    let hello = ExecutorRequest::Hello(ExecutorHello {
+        home_dir,
+        shell: account.shell.clone(),
+        exec_mode,
+        login_shell: true,
+        limits: limits.clone(),
+        env: [
+            ("HOME", account.home.display().to_string()),
+            ("USER", account.name.clone()),
+            ("LOGNAME", account.name.clone()),
+            ("SHELL", account.shell.display().to_string()),
+        ]
+        .map(|(name, value)| (name.to_string(), value))
+        .into(),
+    });
+    let mut writer = ControlWriter { fd: control };
+    writer.send(&hello, None)?;
+    let detail = ResponseDetail::Login {
+        home_dir: account.home,
+        shell: account.shell,
+        limits,
+    };
+    Ok((detail, writer.fd))
+}
+
+#[cfg(unix)]
+fn answer_request(
+    writer: &Mutex<ControlWriter>,
+    request_id: u64,
+    result: Result<ResponseDetail>,
+) -> Result<()> {
+    let response = match result {
+        Ok(detail) => ExecutorResponse::RequestOk { request_id, detail },
+        Err(err) => ExecutorResponse::RequestErr {
+            request_id,
+            message: format!("{err:#}"),
+        },
+    };
+    writer.lock().unwrap().send(&response, None)
+}
+
 #[cfg(unix)]
 impl ExecutorState {
     fn hello(&self) -> Result<&ExecutorHello> {
@@ -991,9 +1295,9 @@ impl ExecutorState {
             .ok_or_else(|| anyhow!("executor received a request before startup completed"))
     }
 
-    fn accounts(&self) -> Result<&AccountPolicy> {
+    fn accounts(&self) -> Result<Arc<AccountPolicy>> {
         self.accounts
-            .as_ref()
+            .clone()
             .ok_or_else(|| anyhow!("this executor decides about no logins"))
     }
 
@@ -1003,82 +1307,8 @@ impl ExecutorState {
         if self.accounts.is_some() {
             anyhow::bail!("the settings of an executor cannot be changed");
         }
-        self.accounts = Some(accounts);
+        self.accounts = Some(Arc::new(accounts));
         Ok(())
-    }
-
-    /// Start an executor that becomes the user before it does anything else.
-    fn open_login(&mut self, user: &str, proof: &LoginProof) -> Result<(ResponseDetail, OwnedFd)> {
-        let mut used = std::mem::take(&mut self.used_sessions);
-        let checked = self
-            .accounts()
-            .and_then(|policy| policy.check_login(user, proof, &mut used));
-        self.used_sessions = used;
-        let account = checked?;
-        let exec_mode = self
-            .hello
-            .as_ref()
-            .ok_or_else(|| anyhow!("executor received a request before startup completed"))?
-            .exec_mode;
-        let (control, child_fd) = socketpair(
-            AddressFamily::Unix,
-            SockType::SeqPacket,
-            None,
-            SockFlag::empty(),
-        )
-        .context("failed to create the login's control socket")?;
-        set_cloexec(&control)?;
-        set_cloexec(&child_fd)?;
-        let search = if account.uid.is_root() {
-            "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
-        } else {
-            "/usr/local/bin:/usr/bin:/bin:/usr/local/sbin:/usr/sbin:/sbin"
-        };
-        // Our `scp` for the old protocol, for a system that has no other.
-        let own = std::env::current_exe()
-            .ok()
-            .and_then(|program| Some(program.parent()?.join("bin")))
-            .filter(|own| own.is_absolute() && own.join("scp").exists())
-            .map_or_else(String::new, |own| format!(":{}", own.display()));
-        // The running program, even when an upgrade has replaced its file: a newer
-        // one may speak another control protocol.
-        let running = PathBuf::from("/proc/self/exe");
-        let program = if running.exists() || running.is_symlink() {
-            running
-        } else {
-            executor_program(None)?.into()
-        };
-        let mut child = Command::new(program)
-            .arg("--internal-executor")
-            .arg("--internal-user")
-            .arg(&account.name)
-            .env_clear()
-            .env("PATH", format!("{search}{own}"))
-            .current_dir("/")
-            .stdin(Stdio::from(child_fd))
-            .spawn()
-            .context("failed to start the login's executor")?;
-        tokio::spawn(async move {
-            let _ = child.wait().await;
-        });
-        let home_dir = if account.home.is_dir() {
-            account.home.clone()
-        } else {
-            PathBuf::from("/")
-        };
-        let hello = ExecutorRequest::Hello(ExecutorHello {
-            home_dir,
-            shell: account.shell.clone(),
-            exec_mode,
-            login_shell: true,
-        });
-        let mut writer = ControlWriter { fd: control };
-        writer.send(&hello, None)?;
-        let detail = ResponseDetail::Login {
-            home_dir: account.home,
-            shell: account.shell,
-        };
-        Ok((detail, writer.fd))
     }
 
     fn send_response(
@@ -1090,26 +1320,21 @@ impl ExecutorState {
     }
 
     fn send_request_result(&self, request_id: u64, result: Result<ResponseDetail>) -> Result<()> {
-        match result {
-            Ok(detail) => {
-                self.send_response(&ExecutorResponse::RequestOk { request_id, detail }, None)
-            }
-            Err(err) => self.send_response(
-                &ExecutorResponse::RequestErr {
-                    request_id,
-                    message: format!("{err:#}"),
-                },
-                None,
-            ),
-        }
+        answer_request(&self.writer, request_id, result)
     }
 
     async fn start_process(
         &self,
-        request: ProcessRequest,
+        mut request: ProcessRequest,
         attached_fd: Option<OwnedFd>,
     ) -> Result<()> {
         let hello = self.hello()?.clone();
+        hello.admit(&mut request)?;
+        // The process that asks knows only the token, and cannot name another socket.
+        if let Some(agent) = request.agent.and_then(|token| self.agents.get(&token)) {
+            let path = agent.path.display().to_string();
+            request.env.insert("SSH_AUTH_SOCK".to_string(), path);
+        }
         let Some(service_fd) = attached_fd else {
             anyhow::bail!("missing Unix service stream for process request");
         };
@@ -1124,6 +1349,7 @@ impl ExecutorState {
 
     async fn start_sftp(&self, attached_fd: Option<OwnedFd>) -> Result<()> {
         let hello = self.hello()?.clone();
+        hello.limits.check_sftp()?;
         let Some(service_fd) = attached_fd else {
             anyhow::bail!("missing Unix service stream for SFTP request");
         };
@@ -1141,7 +1367,7 @@ impl ExecutorState {
         port: u16,
         attached_fd: Option<OwnedFd>,
     ) -> Result<()> {
-        self.hello()?;
+        self.hello()?.limits.check_open(&host, port)?;
         let Some(service_fd) = attached_fd else {
             anyhow::bail!("missing Unix service stream for direct-tcpip request");
         };
@@ -1163,8 +1389,11 @@ impl ExecutorState {
         bind_address: String,
         bind_port: u16,
     ) -> Result<u16> {
-        self.hello()?;
-        let listener = ForwardListener::bind(&bind_address, bind_port)
+        let bind_address = self
+            .hello()?
+            .limits
+            .listen_address(&bind_address, bind_port)?;
+        let listener = ForwardListener::bind(bind_address, bind_port)
             .await
             .with_context(|| format!("failed to bind remote forward {bind_address}:{bind_port}"))?;
         let bound_port = listener
@@ -1208,6 +1437,15 @@ impl ExecutorState {
         }
 
         Ok(bound_port)
+    }
+
+    fn start_agent(&mut self, token: u64) -> Result<()> {
+        if !self.hello()?.limits.agent {
+            anyhow::bail!("agent forwarding is not allowed for this login");
+        }
+        let socket = AgentSocket::start(token, Arc::clone(&self.writer))?;
+        self.agents.insert(token, socket);
+        Ok(())
     }
 
     fn cancel_remote_forward(&mut self, token: u64) -> Result<()> {
@@ -1357,12 +1595,25 @@ async fn dispatch_remote_forward_event(
         .cloned()
         .ok_or_else(|| anyhow!("unknown remote-forward token {}", event.token))?;
 
+    let Some((connected_address, connected_port)) = registration.connected else {
+        let stream = unix_stream_from_fd(event.stream_fd)?;
+        // The client may be slow, or gone. Other connections do not wait for it.
+        tokio::spawn(async move {
+            match registration.session_handle.channel_open_agent().await {
+                Ok(channel) => {
+                    let _ = proxy_byte_streams(channel.into_stream(), stream).await;
+                }
+                Err(err) => debug!("the client's agent cannot be reached: {err}"),
+            }
+        });
+        return Ok(());
+    };
     let stream = tcp_stream_from_fd(event.stream_fd)?;
     let channel = registration
         .session_handle
         .channel_open_forwarded_tcpip(
-            registration.connected_address,
-            registration.connected_port,
+            connected_address,
+            connected_port,
             event.originator_address,
             event.originator_port,
         )
@@ -1406,6 +1657,7 @@ impl ExecutorClient {
         shell: PathBuf,
         exec_mode: ExecMode,
         home_dir: PathBuf,
+        limits: Limits,
         _program_override: Option<OsString>,
     ) -> Result<Self> {
         Ok(Self {
@@ -1415,6 +1667,8 @@ impl ExecutorClient {
                     home_dir,
                     exec_mode,
                     login_shell: false,
+                    limits,
+                    env: BTreeMap::new(),
                 },
                 next_forward_token: AtomicU64::new(1),
                 remote_forward_regs: Mutex::new(HashMap::new()),
@@ -1432,6 +1686,8 @@ impl ExecutorClient {
                     shell: PathBuf::from("cmd.exe"),
                     exec_mode: ExecMode::Cmd,
                     login_shell: false,
+                    limits: Limits::default(),
+                    env: BTreeMap::new(),
                 },
                 next_forward_token: AtomicU64::new(1),
                 remote_forward_regs: Mutex::new(HashMap::new()),
@@ -1440,9 +1696,10 @@ impl ExecutorClient {
         })
     }
 
-    pub async fn start_process(&self, request: ProcessRequest) -> Result<ServiceStream> {
+    pub async fn start_process(&self, mut request: ProcessRequest) -> Result<ServiceStream> {
         let (parent, child) = tokio::io::duplex(MAX_SESSION_MESSAGE_SIZE);
         let hello = self.inner.hello.clone();
+        hello.admit(&mut request)?;
         tokio::spawn(async move {
             let result = if request.pty.is_some() {
                 start_pty_process_service(hello, request, child).await
@@ -1457,6 +1714,7 @@ impl ExecutorClient {
     }
 
     pub async fn start_sftp(&self) -> Result<ServiceStream> {
+        self.inner.hello.limits.check_sftp()?;
         let (parent, child) = tokio::io::duplex(MAX_SESSION_MESSAGE_SIZE);
         let home_dir = self.inner.hello.home_dir.clone();
         tokio::spawn(async move {
@@ -1467,6 +1725,7 @@ impl ExecutorClient {
     }
 
     pub async fn connect_tcp(&self, host: String, port: u16) -> Result<ServiceStream> {
+        self.inner.hello.limits.check_open(&host, port)?;
         let target = TcpStream::connect((host.as_str(), port))
             .await
             .with_context(|| format!("failed to connect to {host}:{port}"))?;
@@ -1477,6 +1736,16 @@ impl ExecutorClient {
             }
         });
         Ok(parent)
+    }
+
+    pub async fn start_agent(&self, _session_handle: server::Handle) -> Result<u64> {
+        anyhow::bail!("agent forwarding is not supported on this system")
+    }
+
+    pub fn redirect_agent(&self, _token: u64, _session_handle: server::Handle) {}
+
+    pub async fn cancel_agent(&self, _token: u64) -> Result<()> {
+        Ok(())
     }
 
     pub async fn start_remote_forward(
@@ -1490,7 +1759,12 @@ impl ExecutorClient {
             .inner
             .next_forward_token
             .fetch_add(1, Ordering::Relaxed);
-        let listener = ForwardListener::bind(&bind_address, bind_port)
+        let bind_address = self
+            .inner
+            .hello
+            .limits
+            .listen_address(&bind_address, bind_port)?;
+        let listener = ForwardListener::bind(bind_address, bind_port)
             .await
             .with_context(|| format!("failed to bind remote forward {bind_address}:{bind_port}"))?;
         let bound_port = listener
@@ -1611,6 +1885,10 @@ where
         builder.cwd(&cwd);
         for (key, value) in env {
             builder.env(key, value);
+        }
+        #[cfg(unix)]
+        if let Some(path) = pair.master.tty_name() {
+            builder.env("SSH_TTY", path);
         }
         if let Some(command) = command {
             builder.arg(hello.exec_mode.command_flag());
@@ -2344,7 +2622,9 @@ fn request_id(request: &ExecutorRequest) -> Option<u64> {
         | ExecutorRequest::StartSftp { request_id }
         | ExecutorRequest::ConnectTcp { request_id, .. }
         | ExecutorRequest::StartRemoteForward { request_id, .. }
-        | ExecutorRequest::CancelRemoteForward { request_id, .. } => Some(*request_id),
+        | ExecutorRequest::CancelRemoteForward { request_id, .. }
+        | ExecutorRequest::StartAgent { request_id, .. }
+        | ExecutorRequest::CancelAgent { request_id, .. } => Some(*request_id),
     }
 }
 
@@ -2402,11 +2682,14 @@ mod tests {
                 shell: PathBuf::from("/bin/sh"),
                 exec_mode: ExecMode::ShellCommand,
                 login_shell: false,
+                limits: Limits::default(),
+                env: BTreeMap::new(),
             },
             ProcessRequest {
                 pty,
                 env: BTreeMap::from([("PATH".to_string(), "/usr/bin:/bin".to_string())]),
                 command: Some(command.to_string()),
+                agent: None,
             },
         )
     }
@@ -2546,6 +2829,8 @@ mod tests {
                 shell: PathBuf::from("/bin/bash"),
                 exec_mode: ExecMode::ShellLogin,
                 login_shell: false,
+                limits: Limits::default(),
+                env: BTreeMap::new(),
             }),
             "failed to encode executor control message",
         )
@@ -2599,6 +2884,8 @@ mod tests {
                 shell: PathBuf::from("/bin/bash"),
                 exec_mode: ExecMode::ShellLogin,
                 login_shell: false,
+                limits: Limits::default(),
+                env: BTreeMap::new(),
             }),
             "failed to encode executor control message",
         )
@@ -2662,6 +2949,8 @@ mod windows_tests {
             shell: windows_whoami_path(),
             exec_mode: ExecMode::ShellCommand,
             login_shell: false,
+            limits: Limits::default(),
+            env: BTreeMap::new(),
         };
         let request = ProcessRequest {
             pty: Some(SerializablePtyRequest {
@@ -2676,6 +2965,7 @@ mod windows_tests {
             }),
             env: BTreeMap::new(),
             command: None,
+            agent: None,
         };
 
         start_pty_process_service(hello, request, service_stream)
@@ -2729,15 +3019,36 @@ mod windows_tests {
         );
     }
 
+    #[test]
+    fn a_forced_command_keeps_the_variables_of_the_helper() {
+        let (mut hello, request) = shell_process("mine", None);
+        hello.env = BTreeMap::from([("HOME".to_string(), "/home/a".to_string())]);
+        let env = ["HOME", "LD_PRELOAD", "LC_ALL", "SSH_CLIENT"]
+            .map(|name| (name.to_string(), "theirs".to_string()));
+        let names = |hello: &ExecutorHello| {
+            let mut request = request.clone();
+            request.env = env.clone().into();
+            hello.admit(&mut request).unwrap();
+            assert_eq!(request.env["HOME"], "/home/a");
+            request.env.into_keys().collect::<Vec<_>>().join(" ")
+        };
+        assert_eq!(names(&hello), "HOME LC_ALL LD_PRELOAD SSH_CLIENT");
+        let mut rules = Rules::default();
+        rules.set("ForceCommand", "ls", &["ls"]).unwrap();
+        hello.limits = rules.limits(&Limits::default(), KeyOptions::default());
+        assert_eq!(names(&hello), "HOME LC_ALL SSH_CLIENT SSH_ORIGINAL_COMMAND");
+    }
+
     #[tokio::test]
     async fn long_names_and_keys_do_not_reach_the_executor() {
         // This client has no executor, so a request that is sent fails.
         let client = ExecutorClient::inert_for_tests().unwrap();
+        let peer = IpAddr::from([127, 0, 0, 1]);
         for (user, key) in [("a".repeat(100_000), 32), ("admin".to_string(), 100_000)] {
-            let refused = client.check_key(&user, vec![0; key]).await.unwrap();
+            let refused = client.check_key(&user, peer, vec![0; key]).await.unwrap();
             assert!(refused.unwrap().contains("too long"));
         }
-        assert!(client.check_key("admin", vec![0; 32]).await.is_err());
+        assert!(client.check_key("admin", peer, vec![0; 32]).await.is_err());
 
         let (sender, _receiver) = socketpair(
             AddressFamily::Unix,
@@ -2765,12 +3076,17 @@ mod windows_tests {
             writer: Arc::new(Mutex::new(ControlWriter { fd: control })),
             hello: None,
             accounts: None,
-            used_sessions: UsedSessions::default(),
+            used_sessions: Arc::default(),
             remote_forwards: HashMap::new(),
+            agents: HashMap::new(),
         };
         let policy = |file: &str| AccountPolicy {
-            keys_files: vec![file.to_string()],
-            allow_users: Vec::new(),
+            rules: Rules {
+                keys_files: Some(vec![file.to_string()]),
+                ..Rules::default()
+            },
+            blocks: Vec::new(),
+            limits: Limits::default(),
             strict_modes: true,
             max_size: 1,
             max_entries: 1,
@@ -2778,7 +3094,10 @@ mod windows_tests {
         };
         state.manage_accounts(policy("mine")).unwrap();
         assert!(state.manage_accounts(policy("/tmp/theirs")).is_err());
-        assert_eq!(state.accounts().unwrap().keys_files, ["mine"]);
+        assert_eq!(
+            state.accounts().unwrap().rules.keys_files,
+            Some(vec!["mine".to_string()])
+        );
     }
 
     #[tokio::test]
@@ -2818,11 +3137,14 @@ mod windows_tests {
             shell: windows_powershell_path(),
             exec_mode: ExecMode::PowerShell,
             login_shell: false,
+            limits: Limits::default(),
+            env: BTreeMap::new(),
         };
         let request = ProcessRequest {
             pty: None,
             env: BTreeMap::new(),
             command: Some("cmd /c echo executor-ok".to_string()),
+            agent: None,
         };
 
         start_piped_process_service(hello, request, service_stream)

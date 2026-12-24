@@ -46,7 +46,7 @@ impl Network {
         }
     }
 
-    fn contains(&self, address: IpAddr) -> bool {
+    pub fn contains(&self, address: IpAddr) -> bool {
         let address = address.to_canonical();
         address.is_ipv4() == self.address.is_ipv4()
             && Self::of(address, self.prefix.min(32), self.prefix).address == self.address

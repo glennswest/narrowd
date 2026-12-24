@@ -59,6 +59,11 @@ struct Cli {
     #[arg(long, hide = true, requires = "internal_executor")]
     internal_user: Option<String>,
 
+    /// The directory that is `/` for that user (Unix only).
+    #[cfg(unix)]
+    #[arg(long, hide = true, requires = "internal_user")]
+    internal_chroot: Option<PathBuf>,
+
     /// Internal pre-auth sandbox probe mode (Unix only).
     #[cfg(unix)]
     #[arg(long, hide = true)]
@@ -96,7 +101,7 @@ fn main() -> Result<()> {
     // Before the runtime, while the process has one thread.
     #[cfg(unix)]
     if let Some(user) = &cli.internal_user {
-        executor::become_user(user)?;
+        executor::become_user(user, cli.internal_chroot.as_deref())?;
     }
 
     let runtime = tokio::runtime::Builder::new_current_thread()

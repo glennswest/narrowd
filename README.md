@@ -67,7 +67,8 @@ single-user design.
   trusted key already has shell access as the same account.
 - **Plain allow-or-deny keys.** Entries with OpenSSH options such as
   `command=`, `from=`, or forwarding restrictions are rejected completely
-  rather than treated as unrestricted keys.
+  rather than treated as unrestricted keys. A daemon that root started keeps
+  to them instead (see STORM.md).
 - **Trusted forwarding.** TCP forwarding is deliberately permissive when
   enabled, so accepted keys can use the host as a tunnel endpoint.
 

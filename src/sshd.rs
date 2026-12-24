@@ -23,7 +23,7 @@ use russh::server::{self, Auth, Msg, Session};
 use russh::{Channel, ChannelId, ChannelMsg, MethodKind, MethodSet};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::oneshot;
+use tokio::sync::{mpsc, oneshot};
 use tokio::time::{Instant as TokioInstant, Sleep, timeout};
 
 use crate::admission::{AdmissionConfig, AdmissionController, AdmissionGuard, PenaltyReason};
@@ -33,10 +33,12 @@ use crate::authorized_keys::{
 use crate::config::AppConfig;
 use crate::executor::{
     self, ExecutorClient, ProcessInput, ProcessOutput, ProcessRequest, SerializablePtyRequest,
-    SerializablePtySize, ServiceStream,
+    SerializablePtySize, ServiceStream, is_env_allowed,
 };
 use crate::log_limiter::{LogDecision, LogKey, LogLimiter};
 use crate::metrics::ServerMetrics;
+use crate::resume::{self, Program, Sessions, Wish};
+use crate::rules::{INTERNAL_SFTP, Limits};
 use crate::sandbox;
 
 pub async fn run(config: AppConfig) -> Result<()> {
@@ -137,12 +139,15 @@ struct Login {
     username: String,
     home_dir: PathBuf,
     shell: PathBuf,
+    /// The executor keeps to them. They are here for an earlier answer.
+    limits: Limits,
     executor: ExecutorClient,
 }
 
 struct AppState {
     config: AppConfig,
     host_keys: Vec<PrivateKey>,
+    host_certificates: Vec<ssh_key::Certificate>,
     executor: ExecutorClient,
     /// The login of the daemon's own user, if that is the only one.
     own_login: Option<Arc<Login>>,
@@ -150,12 +155,15 @@ struct AppState {
     admission: AdmissionController,
     log_limiter: LogLimiter,
     metrics: ServerMetrics,
+    /// Those that can go on after their connection.
+    sessions: Sessions,
 }
 
 impl AppState {
     fn bootstrap(config: AppConfig, executor_program: Option<OsString>) -> Result<Self> {
         let home_dir = dirs::home_dir().context("unable to determine home directory")?;
         let host_keys = load_host_keys(&config.host_keys)?;
+        let host_certificates = load_host_certificates(&config.host_certificates, &host_keys);
         let daemon_username = daemon_username()?;
         #[cfg(unix)]
         let accounts = config.accounts.clone();
@@ -217,17 +225,21 @@ impl AppState {
             config.shell.clone(),
             config.exec_mode,
             home_dir.clone(),
+            config.limits(),
             executor_program,
         )?;
         #[cfg(unix)]
         if let Some(accounts) = &accounts {
-            executor.manage_accounts(accounts.clone())?;
+            let mut accounts = accounts.clone();
+            accounts.limits = config.limits();
+            executor.manage_accounts(accounts)?;
         }
         let own_login = accounts.is_none().then(|| {
             Arc::new(Login {
                 username: daemon_username,
                 home_dir,
                 shell: config.shell.clone(),
+                limits: config.limits(),
                 executor: executor.clone(),
             })
         });
@@ -236,8 +248,10 @@ impl AppState {
             admission: AdmissionController::new(AdmissionConfig::from_app_config(&config)),
             log_limiter: LogLimiter::new(Duration::from_secs(30), 4096),
             metrics: ServerMetrics::new(4096),
+            sessions: Sessions::default(),
             config,
             host_keys,
+            host_certificates,
             executor,
             own_login,
             authorized_keys,
@@ -691,6 +705,7 @@ async fn drive_connection(
     let handler = ClientHandler::new(
         Arc::clone(state),
         Some(peer_addr),
+        socket.local_addr().ok(),
         PreauthContext::new(
             admission_guard,
             auth_success_tx,
@@ -769,6 +784,9 @@ struct PendingChannel {
     channel: Channel<Msg>,
     pty: Option<PtyRequest>,
     env: BTreeMap<String, String>,
+    resume: Option<Wish>,
+    /// The client offers its agent to what runs here.
+    agent: bool,
 }
 
 #[derive(Clone)]
@@ -787,13 +805,44 @@ struct ClientHandler {
     #[cfg(unix)]
     proof: Option<crate::executor::LoginProof>,
     peer: Option<SocketAddr>,
+    /// The daemon's end of the connection.
+    local: Option<SocketAddr>,
     preauth: PreauthContext,
     pending_channels: HashMap<ChannelId, PendingChannel>,
     remote_forwards: HashMap<ForwardKey, RemoteForwardHandle>,
+    agent: Option<Arc<AgentLink>>,
+}
+
+/// The way from this login's processes to the agent of its client. It lasts as long
+/// as the connection, or as a session that outlives that.
+pub(crate) struct AgentLink {
+    token: u64,
+    executor: ExecutorClient,
+}
+
+impl AgentLink {
+    pub(crate) fn redirect(&self, client: server::Handle) {
+        self.executor.redirect_agent(self.token, client);
+    }
+}
+
+impl Drop for AgentLink {
+    fn drop(&mut self) {
+        let (token, executor) = (self.token, self.executor.clone());
+        // Without a runtime the daemon is about to end, and its helpers with it.
+        if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+            runtime.spawn(async move { executor.cancel_agent(token).await });
+        }
+    }
 }
 
 impl ClientHandler {
-    fn new(state: Arc<AppState>, peer: Option<SocketAddr>, preauth: PreauthContext) -> Self {
+    fn new(
+        state: Arc<AppState>,
+        peer: Option<SocketAddr>,
+        local: Option<SocketAddr>,
+        preauth: PreauthContext,
+    ) -> Self {
         Self {
             login: state.own_login.clone(),
             accepted_user: None,
@@ -801,9 +850,11 @@ impl ClientHandler {
             proof: None,
             state,
             peer,
+            local,
             preauth,
             pending_channels: HashMap::new(),
             remote_forwards: HashMap::new(),
+            agent: None,
         }
     }
 
@@ -813,7 +864,13 @@ impl ClientHandler {
             .ok_or_else(|| anyhow!("a request before the login"))
     }
 
-    async fn authorize_key(&mut self, user: &str, public_key: &ssh_key::PublicKey) -> Result<Auth> {
+    /// `certificate` is the one that the client offers its key with.
+    async fn authorize_key(
+        &mut self,
+        user: &str,
+        public_key: &ssh_key::PublicKey,
+        certificate: Option<&ssh_key::Certificate>,
+    ) -> Result<Auth> {
         if let Some(own) = &self.state.own_login
             && !login_user_matches_daemon(user, &own.username)
         {
@@ -837,8 +894,13 @@ impl ClientHandler {
 
         #[cfg(unix)]
         if self.state.manages_accounts() {
-            let key = public_key.to_bytes().context("unusable public key")?;
-            if let Some(reason) = self.state.executor.check_key(user, key).await? {
+            let key = match certificate {
+                Some(certificate) => certificate.to_bytes(),
+                None => public_key.to_bytes(),
+            }
+            .context("unusable public key")?;
+            let peer = self.peer.context("a client without an address")?.ip();
+            if let Some(reason) = self.state.executor.check_key(user, peer, key).await? {
                 self.record_auth_failure(
                     "auth-reject-account",
                     &format!(
@@ -853,6 +915,14 @@ impl ClientHandler {
                 peer_label(self.peer)
             );
             return Ok(Auth::Accept);
+        }
+
+        if certificate.is_some() {
+            self.record_auth_failure(
+                "auth-reject-certificate",
+                "certificates are for a daemon that runs as root",
+            );
+            return Ok(Auth::reject());
         }
 
         if self.state.is_authorized(public_key)? {
@@ -933,7 +1003,16 @@ impl server::Handler for ClientHandler {
         user: &str,
         public_key: &ssh_key::PublicKey,
     ) -> Result<Auth, Self::Error> {
-        self.authorize_key(user, public_key).await
+        self.authorize_key(user, public_key, None).await
+    }
+
+    async fn auth_openssh_certificate_offered(
+        &mut self,
+        user: &str,
+        certificate: &ssh_key::Certificate,
+    ) -> Result<Auth, Self::Error> {
+        let key = ssh_key::PublicKey::new(certificate.public_key().clone(), "");
+        self.authorize_key(user, &key, Some(certificate)).await
     }
 
     #[cfg(unix)]
@@ -959,7 +1038,19 @@ impl server::Handler for ClientHandler {
         user: &str,
         public_key: &ssh_key::PublicKey,
     ) -> Result<Auth, Self::Error> {
-        let auth = self.authorize_key(user, public_key).await?;
+        let auth = self.authorize_key(user, public_key, None).await?;
+        self.accepted_user = matches!(auth, Auth::Accept).then(|| user.to_string());
+        Ok(auth)
+    }
+
+    async fn auth_openssh_certificate(
+        &mut self,
+        user: &str,
+        certificate: &ssh_key::Certificate,
+    ) -> Result<Auth, Self::Error> {
+        let auth = self
+            .auth_openssh_certificate_offered(user, certificate)
+            .await?;
         self.accepted_user = matches!(auth, Auth::Accept).then(|| user.to_string());
         Ok(auth)
     }
@@ -980,11 +1071,17 @@ impl server::Handler for ClientHandler {
                 .take()
                 .context("a login without a verified user")?;
             let proof = self.proof.take().context("a login without a signature")?;
-            let opened = self.state.executor.open_login(&username, proof).await?;
+            let peer = self.peer.context("a client without an address")?.ip();
+            let opened = self
+                .state
+                .executor
+                .open_login(&username, peer, proof)
+                .await?;
             self.login = Some(Arc::new(Login {
                 username,
                 home_dir: opened.home_dir,
                 shell: opened.shell,
+                limits: opened.limits,
                 executor: opened.executor,
             }));
         }
@@ -1009,7 +1106,9 @@ impl server::Handler for ClientHandler {
             PendingChannel {
                 channel,
                 pty: None,
-                env: BTreeMap::new(),
+                env: connection_env(self.peer, self.local),
+                resume: None,
+                agent: false,
             },
         );
         reply.accept().await;
@@ -1026,14 +1125,6 @@ impl server::Handler for ClientHandler {
         reply: server::ChannelOpenHandle,
         _session: &mut Session,
     ) -> Result<(), Self::Error> {
-        if !self.state.config.allow_tcp_forwarding {
-            warn!("direct-tcpip denied by config");
-            reply
-                .reject(russh::ChannelOpenFailure::AdministrativelyProhibited)
-                .await;
-            return Ok(());
-        }
-
         let Some(port) = u16::try_from(port_to_connect).ok() else {
             warn!("direct-tcpip denied due to invalid target port {port_to_connect}");
             reply
@@ -1042,8 +1133,16 @@ impl server::Handler for ClientHandler {
             return Ok(());
         };
 
-        match self
-            .login()?
+        let login = self.login()?;
+        if let Err(err) = login.limits.check_open(host_to_connect, port) {
+            warn!("direct-tcpip denied: {err:#}");
+            reply
+                .reject(russh::ChannelOpenFailure::AdministrativelyProhibited)
+                .await;
+            return Ok(());
+        }
+
+        match login
             .executor
             .connect_tcp(host_to_connect.to_string(), port)
             .await
@@ -1083,6 +1182,25 @@ impl server::Handler for ClientHandler {
         variable_value: &str,
         session: &mut Session,
     ) -> Result<(), Self::Error> {
+        if variable_name == resume::VARIABLE {
+            let login = self.login()?;
+            let wish = Wish::parse(variable_value).filter(|wish| {
+                !self.state.config.session_resume_time.is_zero()
+                    && !login.limits.only_sftp()
+                    && self
+                        .state
+                        .sessions
+                        .grants(&login.username, &login.limits, wish)
+            });
+            if wish.is_some() {
+                self.channel_mut(channel)?.resume = wish;
+                session.channel_success(channel)?;
+            } else {
+                session.channel_failure(channel)?;
+            }
+            return Ok(());
+        }
+
         if !is_env_allowed(variable_name) {
             warn!("rejected env {variable_name} on channel {channel:?}");
             session.channel_failure(channel)?;
@@ -1107,7 +1225,7 @@ impl server::Handler for ClientHandler {
         modes: &[(russh::Pty, u32)],
         session: &mut Session,
     ) -> Result<(), Self::Error> {
-        if !self.state.config.permit_tty {
+        if !self.login()?.limits.tty {
             session.channel_failure(channel)?;
             return Ok(());
         }
@@ -1129,13 +1247,23 @@ impl server::Handler for ClientHandler {
         Ok(())
     }
 
+    async fn agent_request(
+        &mut self,
+        channel: ChannelId,
+        _session: &mut Session,
+    ) -> Result<bool, Self::Error> {
+        let is_allowed = self.login()?.limits.agent;
+        self.channel_mut(channel)?.agent = is_allowed;
+        Ok(is_allowed)
+    }
+
     async fn shell_request(
         &mut self,
         channel: ChannelId,
         session: &mut Session,
     ) -> Result<(), Self::Error> {
         let pending = self.take_channel(channel)?;
-        match launch_shell(self.login()?, pending).await {
+        match self.launch_shell(pending, session.handle()).await {
             Ok(()) => {
                 session.channel_success(channel)?;
             }
@@ -1153,14 +1281,14 @@ impl server::Handler for ClientHandler {
         data: &[u8],
         session: &mut Session,
     ) -> Result<(), Self::Error> {
-        if !self.state.config.permit_exec {
+        if !self.login()?.limits.allows_exec() {
             session.channel_failure(channel)?;
             return Ok(());
         }
 
         let pending = self.take_channel(channel)?;
         let command = String::from_utf8_lossy(data).to_string();
-        match launch_exec(self.login()?, pending, command).await {
+        match self.launch_exec(pending, command, session.handle()).await {
             Ok(()) => {
                 session.channel_success(channel)?;
             }
@@ -1178,13 +1306,34 @@ impl server::Handler for ClientHandler {
         name: &str,
         session: &mut Session,
     ) -> Result<(), Self::Error> {
-        if name != "sftp" || !self.state.config.sftp_enabled {
+        if let Some(order) = name.strip_prefix(SESSIONS_SUBSYSTEM) {
+            let login = self.login()?;
+            // A login for one command has no say about the others.
+            if login.limits.command.is_some() || !login.limits.allows_exec() {
+                session.channel_failure(channel)?;
+                return Ok(());
+            }
+            let channel = self.take_channel(channel)?.channel;
+            session.channel_success(channel.id())?;
+            let sessions = self.state.sessions.clone();
+            let order = order.trim().to_string();
+            tokio::spawn(async move {
+                if let Err(err) =
+                    manage_sessions(&sessions, &login.username, &order, &channel).await
+                {
+                    debug!("no answer about sessions: {err:#}");
+                }
+            });
+            return Ok(());
+        }
+
+        if name != "sftp" || !self.login()?.limits.sftp {
             session.channel_failure(channel)?;
             return Ok(());
         }
 
         let pending = self.take_channel(channel)?;
-        match launch_sftp(self.login()?, pending).await {
+        match self.launch_subsystem(pending, session.handle()).await {
             Ok(()) => {
                 session.channel_success(channel)?;
             }
@@ -1211,19 +1360,15 @@ impl server::Handler for ClientHandler {
         port: &mut u32,
         session: &mut Session,
     ) -> Result<bool, Self::Error> {
-        if !self.state.config.allow_remote_forwarding {
-            warn!("tcpip-forward denied by config");
-            return Ok(false);
-        }
-
-        let bind_host = if self.state.config.gateway_ports {
-            address
-        } else {
-            // Whatever the client asked for, as OpenSSH does.
-            "localhost"
-        };
-
         let requested_port = u16::try_from(*port).context("invalid tcpip-forward port")?;
+        let login = self.login()?;
+        let bind_host = match login.limits.listen_address(address, requested_port) {
+            Ok(bind_host) => bind_host,
+            Err(err) => {
+                warn!("tcpip-forward denied: {err:#}");
+                return Ok(false);
+            }
+        };
         // The client finds its forward by the address it sent.
         let connected_address = address.to_string();
         let key = ForwardKey {
@@ -1239,13 +1384,13 @@ impl server::Handler for ClientHandler {
             return Ok(false);
         }
 
-        match self
-            .login()?
+        // The executor picks the address to listen on by the same limits.
+        match login
             .executor
             .start_remote_forward(
                 session.handle(),
                 connected_address.clone(),
-                bind_host.to_string(),
+                address.to_string(),
                 requested_port,
             )
             .await
@@ -1301,45 +1446,199 @@ impl server::Handler for ClientHandler {
     }
 }
 
-async fn launch_shell(login: Arc<Login>, pending: PendingChannel) -> Result<()> {
-    launch_process(login, pending, None).await
-}
+/// Lists the user's sessions. With ` end NUMBER` behind it, it ends one.
+const SESSIONS_SUBSYSTEM: &str = "sessions@stormssh";
 
-async fn launch_exec(login: Arc<Login>, pending: PendingChannel, command: String) -> Result<()> {
-    launch_process(login, pending, Some(command)).await
-}
-
-async fn launch_sftp(login: Arc<Login>, pending: PendingChannel) -> Result<()> {
-    let stream = login.executor.start_sftp().await?;
-    tokio::spawn(async move {
-        if let Err(err) = bridge_sftp_channel(pending.channel, stream).await {
-            debug!("sftp proxy ended: {err:#}");
-        }
-    });
-    Ok(())
-}
-
-async fn launch_process(
-    login: Arc<Login>,
-    pending: PendingChannel,
-    command: Option<String>,
+async fn manage_sessions(
+    sessions: &Sessions,
+    user: &str,
+    order: &str,
+    channel: &Channel<Msg>,
 ) -> Result<()> {
-    let request = ProcessRequest {
-        pty: pending.pty.as_ref().map(to_executor_pty_request),
-        env: build_child_env(
-            &login,
-            &pending.env,
-            pending.pty.as_ref().map(|pty| pty.term.as_str()),
-        ),
-        command,
+    let status = if order.is_empty() {
+        channel.data_bytes(sessions.list(user)).await?;
+        0
+    } else {
+        let id = order.strip_prefix("end ").and_then(|id| id.parse().ok());
+        match id {
+            Some(id) if sessions.end(user, id).await => 0,
+            _ => 1,
+        }
     };
-    let stream = login.executor.start_process(request).await?;
+    channel.exit_status(status).await?;
+    channel.eof().await?;
+    channel.close().await?;
+    Ok(())
+}
+
+impl ClientHandler {
+    async fn launch_shell(
+        &mut self,
+        pending: PendingChannel,
+        client: server::Handle,
+    ) -> Result<()> {
+        if self.login()?.limits.only_sftp() {
+            return self.launch_sftp(pending).await;
+        }
+        self.launch_process(pending, None, client).await
+    }
+
+    async fn launch_exec(
+        &mut self,
+        pending: PendingChannel,
+        command: String,
+        client: server::Handle,
+    ) -> Result<()> {
+        if self.login()?.limits.only_sftp() {
+            return self.launch_sftp(pending).await;
+        }
+        self.launch_process(pending, Some(command), client).await
+    }
+
+    async fn launch_subsystem(
+        &mut self,
+        pending: PendingChannel,
+        client: server::Handle,
+    ) -> Result<()> {
+        let limits = &self.login()?.limits;
+        if limits.command.is_some() && !limits.only_sftp() {
+            // The executor puts the forced command in the place of this one.
+            return self
+                .launch_process(pending, Some(INTERNAL_SFTP.to_string()), client)
+                .await;
+        }
+        self.launch_sftp(pending).await
+    }
+
+    async fn launch_sftp(&self, pending: PendingChannel) -> Result<()> {
+        let stream = self.login()?.executor.start_sftp().await?;
+        tokio::spawn(async move {
+            if let Err(err) = bridge_sftp_channel(pending.channel, stream).await {
+                debug!("sftp proxy ended: {err:#}");
+            }
+        });
+        Ok(())
+    }
+
+    /// The socket for the agent, which all channels of the connection share.
+    async fn agent_link(&mut self, client: server::Handle) -> Option<Arc<AgentLink>> {
+        if self.agent.is_none() {
+            let executor = self.login().ok()?.executor.clone();
+            match executor.start_agent(client).await {
+                Ok(token) => self.agent = Some(Arc::new(AgentLink { token, executor })),
+                Err(err) => warn!("no socket for the client's agent: {err:#}"),
+            }
+        }
+        self.agent.clone()
+    }
+
+    async fn launch_process(
+        &mut self,
+        pending: PendingChannel,
+        command: Option<String>,
+        client: server::Handle,
+    ) -> Result<()> {
+        let login = self.login()?;
+        let (user, limits) = (&login.username, &login.limits);
+        let peer = peer_label(self.peer);
+        let token = match pending.resume {
+            Some(Wish::Attach(token, received)) => {
+                let place = (token, received);
+                let sessions = &self.state.sessions;
+                if !sessions
+                    .attach(
+                        user,
+                        limits,
+                        place,
+                        pending.channel,
+                        peer,
+                        pending.agent.then_some(client),
+                    )
+                    .await
+                {
+                    anyhow::bail!("the session is gone, or its output is");
+                }
+                return Ok(());
+            }
+            Some(Wish::Start(token)) => Some(token),
+            None => None,
+        };
+        let agent = if pending.agent {
+            self.agent_link(client).await
+        } else {
+            None
+        };
+        let request = ProcessRequest {
+            pty: pending.pty.as_ref().map(to_executor_pty_request),
+            env: build_child_env(
+                &login,
+                &pending.env,
+                pending.pty.as_ref().map(|pty| pty.term.as_str()),
+            ),
+            command: command.clone(),
+            agent: agent.as_ref().map(|agent| agent.token),
+        };
+        let stream = login.executor.start_process(request).await?;
+        let Some(token) = token else {
+            tokio::spawn(async move {
+                if let Err(err) = bridge_process_channel(pending.channel, stream).await {
+                    debug!("process channel bridge ended: {err:#}");
+                }
+            });
+            return Ok(());
+        };
+        let (inputs, outputs) = process_queues(stream);
+        let program = Program {
+            inputs,
+            outputs,
+            command,
+            time: self.state.config.session_resume_time,
+            agent,
+            _login: login.clone(),
+        };
+        self.state
+            .sessions
+            .start(user, limits, token, pending.channel, peer, program);
+        Ok(())
+    }
+}
+
+/// The program's input and output, for a session that has to choose between them.
+fn process_queues(
+    stream: ServiceStream,
+) -> (mpsc::Sender<ProcessInput>, mpsc::Receiver<ProcessOutput>) {
+    let (mut stream_read, mut stream_write) = tokio::io::split(stream);
+    let (inputs, mut next_input) = mpsc::channel(8);
+    let (output, outputs) = mpsc::channel(8);
     tokio::spawn(async move {
-        if let Err(err) = bridge_process_channel(pending.channel, stream).await {
-            debug!("process channel bridge ended: {err:#}");
+        while let Some(message) = next_input.recv().await {
+            if send_process_message(&mut stream_write, &message)
+                .await
+                .is_err()
+            {
+                break;
+            }
+        }
+        let _ = stream_write.shutdown().await;
+    });
+    tokio::spawn(async move {
+        loop {
+            match read_process_message(&mut stream_read).await {
+                Ok(Some(message)) => {
+                    if output.send(message).await.is_err() {
+                        break;
+                    }
+                }
+                Ok(None) => break,
+                // Reset, when the program has left some of its input unread.
+                Err(err) => {
+                    debug!("process stream ended: {err:#}");
+                    break;
+                }
+            }
         }
     });
-    Ok(())
+    (inputs, outputs)
 }
 
 /// scp and sftp take a session without an exit status for a failed one.
@@ -1418,45 +1717,38 @@ async fn handle_process_input(
     stream_write: &mut tokio::io::WriteHalf<ServiceStream>,
 ) -> Result<()> {
     while let Some(message) = chan_read.wait().await {
-        match message {
-            ChannelMsg::Data { data } => {
-                send_process_message(stream_write, &ProcessInput::Data(data.to_vec())).await?;
-            }
-            ChannelMsg::Signal { signal } => {
-                if let Some(signal) = executor::map_signal(&signal) {
-                    send_process_message(stream_write, &ProcessInput::Signal(signal)).await?;
-                }
-            }
-            ChannelMsg::WindowChange {
-                col_width,
-                row_height,
-                pix_width,
-                pix_height,
-            } => {
-                send_process_message(
-                    stream_write,
-                    &ProcessInput::Resize(SerializablePtySize {
-                        rows: clamp_dimension(row_height),
-                        cols: clamp_dimension(col_width),
-                        pixel_width: clamp_dimension(pix_width),
-                        pixel_height: clamp_dimension(pix_height),
-                    }),
-                )
-                .await?;
-            }
-            ChannelMsg::Eof => {
-                send_process_message(stream_write, &ProcessInput::Eof).await?;
-            }
-            ChannelMsg::Close => {
-                let _ = send_process_message(stream_write, &ProcessInput::Close).await;
-                break;
-            }
-            _ => {}
+        if matches!(message, ChannelMsg::Close) {
+            let _ = send_process_message(stream_write, &ProcessInput::Close).await;
+            break;
+        }
+        if let Some(input) = to_process_input(message) {
+            send_process_message(stream_write, &input).await?;
         }
     }
 
     let _ = stream_write.shutdown().await;
     Ok(())
+}
+
+/// What the program gets of a client's message, except for the end of the channel.
+pub(crate) fn to_process_input(message: ChannelMsg) -> Option<ProcessInput> {
+    match message {
+        ChannelMsg::Data { data } => Some(ProcessInput::Data(data.to_vec())),
+        ChannelMsg::Signal { signal } => executor::map_signal(&signal).map(ProcessInput::Signal),
+        ChannelMsg::WindowChange {
+            col_width,
+            row_height,
+            pix_width,
+            pix_height,
+        } => Some(ProcessInput::Resize(SerializablePtySize {
+            rows: clamp_dimension(row_height),
+            cols: clamp_dimension(col_width),
+            pixel_width: clamp_dimension(pix_width),
+            pixel_height: clamp_dimension(pix_height),
+        })),
+        ChannelMsg::Eof => Some(ProcessInput::Eof),
+        _ => None,
+    }
 }
 
 async fn send_process_message<W>(writer: &mut W, message: &ProcessInput) -> Result<()>
@@ -1542,6 +1834,35 @@ fn load_host_keys(paths: &[PathBuf]) -> Result<Vec<PrivateKey>> {
         keys.push(load_or_generate_host_key(first)?);
     }
     Ok(keys)
+}
+
+/// The certificates that belong to a host key. Without one the daemon still has the
+/// bare key, so a bad one is a warning only.
+fn load_host_certificates(paths: &[PathBuf], keys: &[PrivateKey]) -> Vec<ssh_key::Certificate> {
+    let load = |path: &PathBuf| -> Result<ssh_key::Certificate> {
+        let certificate = ssh_key::Certificate::read_file(path)?;
+        if !certificate.cert_type().is_host() {
+            anyhow::bail!("it is for users");
+        }
+        if !keys
+            .iter()
+            .any(|key| key.public_key().key_data() == certificate.public_key())
+        {
+            anyhow::bail!("no HostKey belongs to it");
+        }
+        certificate
+            .verify_signature()
+            .context("its signature is wrong")?;
+        Ok(certificate)
+    };
+    let mut certificates = Vec::new();
+    for path in paths {
+        match load(path) {
+            Ok(certificate) => certificates.push(certificate),
+            Err(err) => warn!("host certificate {} is not used: {err:#}", path.display()),
+        }
+    }
+    certificates
 }
 
 fn load_or_generate_host_key(path: &PathBuf) -> Result<PrivateKey> {
@@ -1653,6 +1974,7 @@ fn build_ssh_config(state: &AppState) -> server::Config {
         // is the same for every name, so a delay protects nothing.
         auth_rejection_time_initial: Some(Duration::ZERO),
         keys: state.host_keys.clone(),
+        certificates: state.host_certificates.clone(),
         preferred: public_exposure_preferred(),
         max_auth_attempts: state.config.max_auth_attempts,
         inactivity_timeout: Some(state.config.inactivity_timeout),
@@ -1675,9 +1997,7 @@ fn build_child_env(
     let mut env = BTreeMap::new();
 
     for (key, value) in requested_env {
-        if is_env_allowed(key) {
-            env.insert(key.clone(), value.clone());
-        }
+        env.insert(key.clone(), value.clone());
     }
 
     env.entry("HOME".to_string())
@@ -1769,8 +2089,7 @@ fn public_exposure_preferred() -> russh::Preferred {
         // algorithm accepted below. A client signs with an RSA key only when
         // this names a SHA-2 variant. No RSA host key is loaded.
         key: Cow::Owned(user_signature_algorithms()),
-        // Certificate host keys are client-only and must remain disabled for
-        // this server's explicit public-exposure algorithm policy.
+        // For clients only. The server offers the certificates that it has.
         host_key_certificates: Cow::Borrowed(&[]),
         cipher: Cow::Owned(vec![
             russh::cipher::CHACHA20_POLY1305,
@@ -1788,12 +2107,24 @@ fn public_exposure_preferred() -> russh::Preferred {
     }
 }
 
-fn is_env_allowed(name: &str) -> bool {
-    name == "TERM"
-        || name == "COLORTERM"
-        || name == "LANG"
-        || name == "TZ"
-        || name.starts_with("LC_")
+/// OpenSSH's variables that name both ends of the connection.
+fn connection_env(peer: Option<SocketAddr>, local: Option<SocketAddr>) -> BTreeMap<String, String> {
+    let (Some(peer), Some(local)) = (peer, local) else {
+        return BTreeMap::new();
+    };
+    let ip = |address: SocketAddr| address.ip().to_canonical();
+    let (from, to) = (ip(peer), ip(local));
+    let (from_port, to_port) = (peer.port(), local.port());
+    BTreeMap::from([
+        (
+            "SSH_CLIENT".to_string(),
+            format!("{from} {from_port} {to_port}"),
+        ),
+        (
+            "SSH_CONNECTION".to_string(),
+            format!("{from} {from_port} {to} {to_port}"),
+        ),
+    ])
 }
 
 fn peer_label(peer: Option<std::net::SocketAddr>) -> String {
@@ -1882,6 +2213,15 @@ mod tests {
     use std::os::unix::fs::PermissionsExt;
     #[cfg(unix)]
     use tempfile::TempDir;
+
+    #[test]
+    fn names_both_ends_of_the_connection() {
+        let ends = ["[::ffff:192.0.2.1]:50000", "192.0.2.2:22"].map(|end| end.parse().ok());
+        let env = connection_env(ends[0], ends[1]);
+        assert_eq!(env["SSH_CLIENT"], "192.0.2.1 50000 22");
+        assert_eq!(env["SSH_CONNECTION"], "192.0.2.1 50000 192.0.2.2 22");
+        assert!(connection_env(ends[0], None).is_empty());
+    }
 
     #[test]
     fn rejects_non_matching_login_usernames() {
@@ -1996,6 +2336,33 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    fn uses_only_certificates_of_its_host_keys() {
+        use ssh_key::certificate::{Builder, CertType};
+        let new =
+            || PrivateKey::random(&mut UnwrapErr(getrandom::SysRng), Algorithm::Ed25519).unwrap();
+        let (authority, own, other) = (new(), new(), new());
+        let root = tempfile::TempDir::new().unwrap();
+        let mut paths = vec![root.path().join("missing")];
+        for (name, key, kind) in [
+            ("good", &own, CertType::Host),
+            ("other", &other, CertType::Host),
+            ("user", &own, CertType::User),
+        ] {
+            let data = key.public_key().key_data().clone();
+            let mut builder = Builder::new(vec![1; 16], data, 0, u64::MAX).unwrap();
+            builder.cert_type(kind).unwrap();
+            builder.key_id(name).unwrap();
+            builder.valid_principal("h").unwrap();
+            let path = root.path().join(name);
+            builder.sign(&authority).unwrap().write_file(&path).unwrap();
+            paths.push(path);
+        }
+        let found = load_host_certificates(&paths, &[own]);
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].key_id(), "good");
+    }
+
+    #[test]
     fn rejects_host_keys_with_group_or_other_permissions() {
         let tempdir = TempDir::new().unwrap();
         let host_key_path = tempdir.path().join("ssh_host_ed25519_key");
@@ -2032,6 +2399,7 @@ mod tests {
             admission: AdmissionController::new(AdmissionConfig::from_app_config(&config)),
             config,
             host_keys: vec![host_key],
+            host_certificates: Vec::new(),
             executor: ExecutorClient::inert_for_tests().unwrap(),
             own_login: None,
             authorized_keys: AuthorizedKeysStore::empty_missing(
@@ -2041,6 +2409,7 @@ mod tests {
                 authorized_keys_reload_interval,
             ),
             log_limiter: LogLimiter::new(Duration::from_secs(30), 64),
+            sessions: Sessions::default(),
             metrics: ServerMetrics::new(64),
         };
 

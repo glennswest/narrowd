@@ -29,11 +29,27 @@ A daemon that runs as root lets each user of `/etc/passwd` log in, as OpenSSH do
 
 | Setting | Default for root | Difference from OpenSSH |
 |---|---|---|
+| `HostCertificate` | none | One for each `HostKey` that has one. A bad one is a warning in the log |
 | `HostKey` | `/etc/ssh/ssh_host_{ed25519,ecdsa,rsa}_key`, those that exist | An RSA key is not used. If there is no key, an Ed25519 key is made |
-| `AuthorizedKeysFile` | `.ssh/authorized_keys .ssh/authorized_keys2` | A line with options in front of the key is not used. `%h`, `%u` and `%%` are known |
+| `AuthorizedKeysFile` | `.ssh/authorized_keys .ssh/authorized_keys2` | `%h`, `%u` and `%%` are known. The options in front of a key are described below |
 | `StrictModes` | `yes` | |
-| `AllowUsers` | everybody | Names only; a pattern is an error |
+| `AllowUsers`, `DenyUsers`, `AllowGroups`, `DenyGroups` | everybody | `*`, `?` and `user@address`; no `!`, and no names of hosts |
+| `PermitRootLogin` | `prohibit-password` | `yes` is the same, as there are no passwords |
+| `TrustedUserCAKeys`, `AuthorizedPrincipalsFile` | `none` | |
+| `RevokedKeys` | `none` | Public keys, one on each line: of users and of authorities. Revocation lists (KRL) are not read; a list that cannot be read refuses every login |
+| `AuthorizedKeysCommand`, `AuthorizedKeysCommandUser` | `none` | `%u`, `%U`, `%h`, `%t`, `%k`, `%f` and `%%` are known; it has ten seconds |
+| `ForceCommand` | `none` | `internal-sftp` takes no options |
+| `ChrootDirectory` | `none` | |
+| `PermitOpen`, `PermitListen` | `any` | |
+| `AllowTcpForwarding` | `yes` | `AllowRemoteForwarding` after it sets that direction alone |
+| `Match` | | `all`, `User`, `Group` and `Address`. An earlier block counts before a later one; outside of blocks, a later line replaces an earlier one |
 | `Shell` | the user's own | |
+
+Options in front of a key are kept as OpenSSH does: `command`, `from`, `expiry-time`, `restrict`, `pty`, `port-forwarding`, `permitopen`, `permitlisten`, and those with `no-`. Those about agents, X11, `environment`, `tunnel` and `user-rc` change nothing, because the daemon does none of that. A line with any other option approves nothing, as it may be a limit. `from` takes addresses, networks and address patterns; names of hosts are not looked up. A time without `Z` is in UTC and not in local time.
+
+**Certificates.** A login with one needs an authority that is in `TrustedUserCAKeys`, or behind `cert-authority` in the user's own keys file. The certificate has to be for users, for now, and for a name: the user's, or one in `principals=` or `AuthorizedPrincipalsFile`. One without names is refused. `force-command` and `source-address` are kept, and any other critical option refuses the certificate. A terminal and forwarding need `permit-pty` and `permit-port-forwarding` in it. Certificates need a daemon that runs as root.
+
+`TrustedUserCAKeys`, `RevokedKeys` and the program of `AuthorizedKeysCommand` must be out of reach of everybody but root, with every directory above them.
 
 A user with an expired account, or whose shell is `nologin` or `false`, is refused, and while `/etc/nologin` exists only root can log in. A locked password does not matter. The reason for a refusal is logged and never sent. PAM is not used, so its limits, its session setup and accounts from outside `/etc/passwd` do not exist here.
 
@@ -43,9 +59,28 @@ Three kinds of process do this (`src/accounts.rs`, `src/executor.rs`):
 2. A helper as root that reads accounts and key files. It decides about each key, and for a login it starts the third.
 3. One helper for each login. It becomes the user before it does anything else, runs the user's programs, SFTP and forwarding, and ends with the connection.
 
-The helper trusts the first process with nothing, because that one reads what strangers send. For a login it wants what the client signed, and verifies the signature, the user name in it and the key again. A signature opens one login: the helper remembers the last 65536 sessions. It takes its settings once, at the start.
+The helper trusts the first process with nothing, because that one reads what strangers send. For a login it wants what the client signed, and verifies the signature, the user name in it and the key or certificate again. A signature opens one login: the helper remembers the last 65536 sessions. It takes its settings once, at the start.
+
+The helper also works out what a login may do (`src/rules.rs`), from the settings and from the options of the key, and the login's own helper keeps to it. So a forced command, a refused terminal or a refused forward holds against the first process too. **What it takes from that process is the client's address**, for `from`, `Match Address` and `user@address`: they do not hold against someone who has taken that process over.
 
 **Known limit:** one process serves all connections, where OpenSSH has one for each. Someone who takes it over cannot log in as a user who is not there, but controls the connections of everybody who is, and of everybody who logs in after that. That process also holds the host keys.
+
+## Sessions that outlive their connection
+
+A client that asks for it can lose its link, log in again from any address, and go on with the same shell or command (`src/resume.rs`; `ssh` in stormshell-admin does). Other clients notice nothing: without the request, a session ends with its connection.
+
+- The client sends `STORMSSH_RESUME` as an environment variable before it starts the session: `start TOKEN`, and to come back `attach TOKEN COUNT`. The daemon answers with a failure if it will not do that, as OpenSSH does for an unknown variable.
+- Nothing is lost or doubled: `COUNT` is how much output the client has, and the answer begins with how much input arrived. The daemon keeps the last 4 MiB that it sent, and 4 MiB more while nobody is there. Then the program waits.
+- The way to the client's agent, if it was allowed, leads to the agent of the client that came back.
+- To come back takes a login as the same user with the same limits, so a key with a forced command does not reach the session of another key. The token alone opens nothing.
+- A session without a client ends after `SessionResumeTime` (default `1h`; `0` turns all this off). One that the client closes ends at once. A user has at most 64 of them, and none survives a restart of the daemon.
+- The subsystem `sessions@stormssh` lists the user's sessions, and ` end NUMBER` behind the name ends one. Root sees those of all users.
+
+The first process holds these sessions, like all others, so its known limit counts for them too.
+
+## Agent forwarding
+
+`ssh -A` works if `AllowAgentForwarding` and the options of the key or certificate allow it. The login's own helper makes the socket, in a new directory under `/tmp` that only its user can enter, and sets `SSH_AUTH_SOCK` itself, so that the network process cannot name another one. Each connection to the socket becomes a channel to the client.
 
 ## The old scp protocol
 

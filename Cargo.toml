@@ -18,7 +18,7 @@ futures = "0.3.33"
 getrandom = "0.4.3"
 log = "0.4.33"
 portable-pty = "0.9.0"
-russh = { git = "https://github.com/glennswest/russh", rev = "7b83f6d1adeb7cdad86eedbeba4737e4cfbf8d7a", default-features = false, features = ["ring", "rsa"] }
+russh = { git = "https://github.com/glennswest/russh", rev = "0e00d05a005c14f52a94a342de9d265ad8953ca2", default-features = false, features = ["ring", "rsa"] }
 russh-sftp = { git = "https://github.com/glennswest/russh-sftp", rev = "43bb3d271b3584379045366871eb7fce0f5fa9fb" }
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.151"
