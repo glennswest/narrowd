@@ -188,6 +188,7 @@ pub struct AppConfig {
     pub port: u16,
     /// Those that exist are used. The first is made if none can be used.
     pub host_keys: Vec<PathBuf>,
+    pub host_certificates: Vec<PathBuf>,
     /// The keys of the daemon's own user, unless `accounts` is set.
     pub authorized_keys_file: PathBuf,
     /// Set for root: every local user can log in, as with OpenSSH.
@@ -272,6 +273,7 @@ impl AppConfig {
             listen_address: "0.0.0.0".to_string(),
             port: 2222,
             host_keys,
+            host_certificates: Vec::new(),
             #[cfg(unix)]
             accounts: root.then(|| crate::executor::AccountPolicy {
                 rules: crate::rules::Rules::default(),
@@ -394,6 +396,10 @@ impl AppConfig {
                 }
                 "hostkey" => {
                     host_keys.push(resolve_config_path(&values.join(" "), base_dir)?);
+                }
+                "hostcertificate" => {
+                    self.host_certificates
+                        .push(resolve_config_path(&values.join(" "), base_dir)?);
                 }
                 "authorizedkeysfile" => {
                     #[cfg(unix)]
@@ -731,6 +737,9 @@ impl AppConfig {
         };
         for key in &self.host_keys {
             add("HostKey", key.display().to_string());
+        }
+        for certificate in &self.host_certificates {
+            add("HostCertificate", certificate.display().to_string());
         }
         #[cfg(unix)]
         let accounts = self.accounts.as_ref();

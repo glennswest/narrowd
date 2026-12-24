@@ -146,6 +146,7 @@ struct Login {
 struct AppState {
     config: AppConfig,
     host_keys: Vec<PrivateKey>,
+    host_certificates: Vec<ssh_key::Certificate>,
     executor: ExecutorClient,
     /// The login of the daemon's own user, if that is the only one.
     own_login: Option<Arc<Login>>,
@@ -159,6 +160,7 @@ impl AppState {
     fn bootstrap(config: AppConfig, executor_program: Option<OsString>) -> Result<Self> {
         let home_dir = dirs::home_dir().context("unable to determine home directory")?;
         let host_keys = load_host_keys(&config.host_keys)?;
+        let host_certificates = load_host_certificates(&config.host_certificates, &host_keys);
         let daemon_username = daemon_username()?;
         #[cfg(unix)]
         let accounts = config.accounts.clone();
@@ -245,6 +247,7 @@ impl AppState {
             metrics: ServerMetrics::new(4096),
             config,
             host_keys,
+            host_certificates,
             executor,
             own_login,
             authorized_keys,
@@ -829,7 +832,13 @@ impl ClientHandler {
             .ok_or_else(|| anyhow!("a request before the login"))
     }
 
-    async fn authorize_key(&mut self, user: &str, public_key: &ssh_key::PublicKey) -> Result<Auth> {
+    /// `certificate` is the one that the client offers its key with.
+    async fn authorize_key(
+        &mut self,
+        user: &str,
+        public_key: &ssh_key::PublicKey,
+        certificate: Option<&ssh_key::Certificate>,
+    ) -> Result<Auth> {
         if let Some(own) = &self.state.own_login
             && !login_user_matches_daemon(user, &own.username)
         {
@@ -853,7 +862,11 @@ impl ClientHandler {
 
         #[cfg(unix)]
         if self.state.manages_accounts() {
-            let key = public_key.to_bytes().context("unusable public key")?;
+            let key = match certificate {
+                Some(certificate) => certificate.to_bytes(),
+                None => public_key.to_bytes(),
+            }
+            .context("unusable public key")?;
             let peer = self.peer.context("a client without an address")?.ip();
             if let Some(reason) = self.state.executor.check_key(user, peer, key).await? {
                 self.record_auth_failure(
@@ -870,6 +883,14 @@ impl ClientHandler {
                 peer_label(self.peer)
             );
             return Ok(Auth::Accept);
+        }
+
+        if certificate.is_some() {
+            self.record_auth_failure(
+                "auth-reject-certificate",
+                "certificates are for a daemon that runs as root",
+            );
+            return Ok(Auth::reject());
         }
 
         if self.state.is_authorized(public_key)? {
@@ -950,7 +971,16 @@ impl server::Handler for ClientHandler {
         user: &str,
         public_key: &ssh_key::PublicKey,
     ) -> Result<Auth, Self::Error> {
-        self.authorize_key(user, public_key).await
+        self.authorize_key(user, public_key, None).await
+    }
+
+    async fn auth_openssh_certificate_offered(
+        &mut self,
+        user: &str,
+        certificate: &ssh_key::Certificate,
+    ) -> Result<Auth, Self::Error> {
+        let key = ssh_key::PublicKey::new(certificate.public_key().clone(), "");
+        self.authorize_key(user, &key, Some(certificate)).await
     }
 
     #[cfg(unix)]
@@ -976,7 +1006,19 @@ impl server::Handler for ClientHandler {
         user: &str,
         public_key: &ssh_key::PublicKey,
     ) -> Result<Auth, Self::Error> {
-        let auth = self.authorize_key(user, public_key).await?;
+        let auth = self.authorize_key(user, public_key, None).await?;
+        self.accepted_user = matches!(auth, Auth::Accept).then(|| user.to_string());
+        Ok(auth)
+    }
+
+    async fn auth_openssh_certificate(
+        &mut self,
+        user: &str,
+        certificate: &ssh_key::Certificate,
+    ) -> Result<Auth, Self::Error> {
+        let auth = self
+            .auth_openssh_certificate_offered(user, certificate)
+            .await?;
         self.accepted_user = matches!(auth, Auth::Accept).then(|| user.to_string());
         Ok(auth)
     }
@@ -1577,6 +1619,35 @@ fn load_host_keys(paths: &[PathBuf]) -> Result<Vec<PrivateKey>> {
     Ok(keys)
 }
 
+/// The certificates that belong to a host key. Without one the daemon still has the
+/// bare key, so a bad one is a warning only.
+fn load_host_certificates(paths: &[PathBuf], keys: &[PrivateKey]) -> Vec<ssh_key::Certificate> {
+    let load = |path: &PathBuf| -> Result<ssh_key::Certificate> {
+        let certificate = ssh_key::Certificate::read_file(path)?;
+        if !certificate.cert_type().is_host() {
+            anyhow::bail!("it is for users");
+        }
+        if !keys
+            .iter()
+            .any(|key| key.public_key().key_data() == certificate.public_key())
+        {
+            anyhow::bail!("no HostKey belongs to it");
+        }
+        certificate
+            .verify_signature()
+            .context("its signature is wrong")?;
+        Ok(certificate)
+    };
+    let mut certificates = Vec::new();
+    for path in paths {
+        match load(path) {
+            Ok(certificate) => certificates.push(certificate),
+            Err(err) => warn!("host certificate {} is not used: {err:#}", path.display()),
+        }
+    }
+    certificates
+}
+
 fn load_or_generate_host_key(path: &PathBuf) -> Result<PrivateKey> {
     if path.exists() {
         let key = PrivateKey::read_openssh_file(path)
@@ -1686,6 +1757,7 @@ fn build_ssh_config(state: &AppState) -> server::Config {
         // is the same for every name, so a delay protects nothing.
         auth_rejection_time_initial: Some(Duration::ZERO),
         keys: state.host_keys.clone(),
+        certificates: state.host_certificates.clone(),
         preferred: public_exposure_preferred(),
         max_auth_attempts: state.config.max_auth_attempts,
         inactivity_timeout: Some(state.config.inactivity_timeout),
@@ -1800,8 +1872,7 @@ fn public_exposure_preferred() -> russh::Preferred {
         // algorithm accepted below. A client signs with an RSA key only when
         // this names a SHA-2 variant. No RSA host key is loaded.
         key: Cow::Owned(user_signature_algorithms()),
-        // Certificate host keys are client-only and must remain disabled for
-        // this server's explicit public-exposure algorithm policy.
+        // For clients only. The server offers the certificates that it has.
         host_key_certificates: Cow::Borrowed(&[]),
         cipher: Cow::Owned(vec![
             russh::cipher::CHACHA20_POLY1305,
@@ -2048,6 +2119,34 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    fn uses_only_certificates_of_its_host_keys() {
+        use ssh_key::certificate::{Builder, CertType};
+        let new = || {
+            PrivateKey::random(&mut UnwrapErr(getrandom::SysRng), Algorithm::Ed25519).unwrap()
+        };
+        let (authority, own, other) = (new(), new(), new());
+        let root = tempfile::TempDir::new().unwrap();
+        let mut paths = vec![root.path().join("missing")];
+        for (name, key, kind) in [
+            ("good", &own, CertType::Host),
+            ("other", &other, CertType::Host),
+            ("user", &own, CertType::User),
+        ] {
+            let data = key.public_key().key_data().clone();
+            let mut builder = Builder::new(vec![1; 16], data, 0, u64::MAX).unwrap();
+            builder.cert_type(kind).unwrap();
+            builder.key_id(name).unwrap();
+            builder.valid_principal("h").unwrap();
+            let path = root.path().join(name);
+            builder.sign(&authority).unwrap().write_file(&path).unwrap();
+            paths.push(path);
+        }
+        let found = load_host_certificates(&paths, &[own]);
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].key_id(), "good");
+    }
+
+    #[test]
     fn rejects_host_keys_with_group_or_other_permissions() {
         let tempdir = TempDir::new().unwrap();
         let host_key_path = tempdir.path().join("ssh_host_ed25519_key");
@@ -2084,6 +2183,7 @@ mod tests {
             admission: AdmissionController::new(AdmissionConfig::from_app_config(&config)),
             config,
             host_keys: vec![host_key],
+            host_certificates: Vec::new(),
             executor: ExecutorClient::inert_for_tests().unwrap(),
             own_login: None,
             authorized_keys: AuthorizedKeysStore::empty_missing(

@@ -103,8 +103,8 @@ pub struct Limits {
     /// Runs instead of whatever the client asks for.
     pub command: Option<String>,
     /// The lists of the settings and of the key. Each has to allow a place.
-    open: Vec<Vec<Place>>,
-    listen: Vec<Vec<Place>>,
+    pub(crate) open: Vec<Vec<Place>>,
+    pub(crate) listen: Vec<Vec<Place>>,
 }
 
 impl Default for Limits {
@@ -217,6 +217,14 @@ pub struct Rules {
     pub root_login: Option<RootLogin>,
     pub command: Option<String>,
     pub chroot: Option<String>,
+    /// Files with the keys that sign certificates, with the names that a user
+    /// accepts in them, and with the keys that are good for nothing.
+    pub user_authorities: Option<String>,
+    pub principals_file: Option<String>,
+    pub revoked_keys: Option<String>,
+    /// Prints lines like those of a keys file.
+    pub keys_command: Option<String>,
+    pub keys_command_user: Option<String>,
     tty: Option<bool>,
     exec: Option<bool>,
     sftp: Option<bool>,
@@ -269,6 +277,11 @@ impl Rules {
                 }
                 self.chroot = Some(rest.to_string());
             }
+            "trustedusercakeys" => self.user_authorities = Some(absolute(one()?)?),
+            "authorizedprincipalsfile" => self.principals_file = Some(one()?.to_string()),
+            "revokedkeys" => self.revoked_keys = Some(absolute(one()?)?),
+            "authorizedkeyscommand" => self.keys_command = Some(absolute(rest)?),
+            "authorizedkeyscommanduser" => self.keys_command_user = Some(one()?.to_string()),
             "permittty" => self.tty = Some(yes()?),
             "permitexec" => self.exec = Some(yes()?),
             "sftpenabled" => self.sftp = Some(yes()?),
@@ -296,7 +309,8 @@ impl Rules {
             };
         }
         fill!(keys_files allow_users deny_users allow_groups deny_groups root_login command
-            chroot tty exec sftp local_forwarding remote_forwarding gateway_ports open listen);
+            chroot user_authorities principals_file revoked_keys keys_command keys_command_user
+            tty exec sftp local_forwarding remote_forwarding gateway_ports open listen);
     }
 
     /// The limits of a login under these rules and the options of its key.
@@ -397,6 +411,11 @@ impl Rules {
         );
         add("ForceCommand", self.command.clone());
         add("ChrootDirectory", self.chroot.clone());
+        add("TrustedUserCAKeys", self.user_authorities.clone());
+        add("AuthorizedPrincipalsFile", self.principals_file.clone());
+        add("RevokedKeys", self.revoked_keys.clone());
+        add("AuthorizedKeysCommand", self.keys_command.clone());
+        add("AuthorizedKeysCommandUser", self.keys_command_user.clone());
         add("PermitTTY", yes(self.tty));
         add("PermitExec", yes(self.exec));
         add("SftpEnabled", yes(self.sftp));
@@ -408,6 +427,18 @@ impl Rules {
         add("PermitListen", places(&self.listen));
         lines
     }
+}
+
+/// Without the value that turns a setting off.
+pub fn unless_none(value: &Option<String>) -> Option<&str> {
+    value.as_deref().filter(|value| *value != "none")
+}
+
+fn absolute(path: &str) -> Result<String> {
+    if path != "none" && !path.starts_with('/') {
+        bail!("expected an absolute path or none");
+    }
+    Ok(path.to_string())
 }
 
 /// Whether forwards to and from the server are allowed.
@@ -665,6 +696,10 @@ pub fn rules_for(
 pub struct KeyOptions {
     from: Option<String>,
     expires: Option<u64>,
+    /// The key opens no login itself, but signs the certificates that do.
+    authority: bool,
+    /// The names that a certificate may be for, instead of the user's.
+    principals: Option<String>,
     tty: bool,
     forwarding: bool,
     pub command: Option<String>,
@@ -677,6 +712,8 @@ impl Default for KeyOptions {
         Self {
             from: None,
             expires: None,
+            authority: false,
+            principals: None,
             tty: true,
             forwarding: true,
             command: None,
@@ -716,6 +753,10 @@ impl KeyOptions {
                     None,
                 )
                 | ("environment" | "tunnel", Some(_)) => {}
+                ("cert-authority", None) => options.authority = true,
+                ("principals", Some(value)) if options.principals.is_none() => {
+                    options.principals = Some(value);
+                }
                 ("command", Some(value)) if options.command.is_none() => {
                     options.command = Some(value);
                 }
@@ -732,7 +773,63 @@ impl KeyOptions {
                 _ => bail!("the option {name} is unknown, wrong or there twice"),
             }
         }
+        if options.principals.is_some() && !options.authority {
+            bail!("principals without cert-authority");
+        }
         Ok(options)
+    }
+
+    /// What a certificate allows from there. What it does not mention is off.
+    pub fn of_certificate(
+        critical: &BTreeMap<String, String>,
+        extensions: &BTreeMap<String, String>,
+        peer: IpAddr,
+    ) -> Result<Self> {
+        let mut options = Self {
+            tty: extensions.contains_key("permit-pty"),
+            forwarding: extensions.contains_key("permit-port-forwarding"),
+            ..Self::default()
+        };
+        for (name, value) in critical {
+            match name.as_str() {
+                "force-command" => options.command = Some(value.clone()),
+                "source-address" => {
+                    if !in_list(value, |entry| Ok(entry.parse::<Network>()?.contains(peer)))? {
+                        bail!("the certificate is not for this address");
+                    }
+                }
+                // That is what critical means.
+                other => bail!("the certificate has the unknown option {other}"),
+            }
+        }
+        Ok(options)
+    }
+
+    /// Whether the line is for this: a key, or a certificate for these names that
+    /// the key has signed.
+    fn check_use(&self, user: &str, certificate: Option<&[String]>) -> Result<()> {
+        match (certificate, &self.principals) {
+            (None, _) if self.authority => bail!("the key only signs certificates"),
+            (None, _) => Ok(()),
+            (Some(_), _) if !self.authority => bail!("the key does not sign certificates"),
+            (Some(names), Some(list)) if list.split(',').any(|name| has(names, name)) => Ok(()),
+            (Some(names), None) if has(names, user) => Ok(()),
+            _ => bail!("the certificate is for others"),
+        }
+    }
+
+    /// The options of a certificate together with those of what approved it.
+    pub fn and(mut self, other: Self) -> Result<Self> {
+        self.tty &= other.tty;
+        self.forwarding &= other.forwarding;
+        if self.command.is_some() && other.command.is_some() && self.command != other.command {
+            bail!("the certificate and the user want different commands");
+        }
+        self.command = self.command.or(other.command);
+        // A certificate has no such lists.
+        self.open.extend(other.open);
+        self.listen.extend(other.listen);
+        Ok(self)
     }
 
     fn check(&self, peer: IpAddr, now: u64) -> Result<()> {
@@ -746,6 +843,10 @@ impl KeyOptions {
         }
         Ok(())
     }
+}
+
+fn has(names: &[String], name: &str) -> bool {
+    names.iter().any(|own| own == name)
 }
 
 /// The options with `,` between them, outside of quotes.
@@ -803,14 +904,34 @@ pub fn split_key_line(line: &str, is_key: impl Fn(&str) -> bool) -> Option<(&str
     None
 }
 
-/// The options of a key for a client from there, or why it is not approved.
-pub fn key_options(text: &str, peer: IpAddr, now: u64) -> Result<KeyOptions> {
-    if text.is_empty() {
-        return Ok(KeyOptions::default());
+/// The login that a line with options may be for.
+#[derive(Clone, Copy)]
+pub struct Attempt<'a> {
+    pub user: &'a str,
+    pub peer: IpAddr,
+    /// Seconds since 1970.
+    pub now: u64,
+    /// The names in a certificate, if the login is with one.
+    pub certificate: Option<&'a [String]>,
+}
+
+impl Attempt<'_> {
+    /// The options in front of a key for this login, or why it is not approved.
+    pub fn key_options(&self, text: &str) -> Result<KeyOptions> {
+        let options = self.other_options(text)?;
+        options.check_use(self.user, self.certificate)?;
+        Ok(options)
     }
-    let options = KeyOptions::parse(text)?;
-    options.check(peer, now)?;
-    Ok(options)
+
+    /// The same for the options in front of a name in a principals file.
+    pub fn other_options(&self, text: &str) -> Result<KeyOptions> {
+        if text.is_empty() {
+            return Ok(KeyOptions::default());
+        }
+        let options = KeyOptions::parse(text)?;
+        options.check(self.peer, self.now)?;
+        Ok(options)
+    }
 }
 
 /// `YYYYMMDD[HHMM[SS]]` as seconds since 1970, in UTC with or without a `Z`.
@@ -861,6 +982,16 @@ mod tests {
 
     fn peer(text: &str) -> IpAddr {
         text.parse().unwrap()
+    }
+
+    fn key_options(text: &str, peer: IpAddr, now: u64) -> Result<KeyOptions> {
+        Attempt {
+            user: "admin",
+            peer,
+            now,
+            certificate: None,
+        }
+        .key_options(text)
     }
 
     fn rules(text: &str) -> Rules {
@@ -944,7 +1075,7 @@ mod tests {
         for bad in [
             "",
             "no-pty,",
-            "cert-authority",
+            "principals=\"a\"",
             "verify-required",
             "command=ls",
             "command=\"ls",
@@ -956,6 +1087,58 @@ mod tests {
         ] {
             assert!(KeyOptions::parse(bad).is_err(), "{bad}");
         }
+    }
+
+    #[test]
+    fn a_certificate_is_for_the_names_in_it() {
+        let names = ["admin".to_string(), "ops".to_string()];
+        let attempt = |user, certificate| Attempt {
+            user,
+            peer: peer("10.0.0.1"),
+            now: 0,
+            certificate,
+        };
+        for (options, user, with_certificate, expected) in [
+            ("cert-authority", "admin", true, true),
+            ("cert-authority", "root", true, false),
+            ("cert-authority,principals=\"x,ops\"", "root", true, true),
+            ("cert-authority,principals=\"x\"", "admin", true, false),
+            ("cert-authority", "admin", false, false),
+            ("", "admin", true, false),
+        ] {
+            let certificate = with_certificate.then_some(&names[..]);
+            let found = attempt(user, certificate).key_options(options);
+            assert_eq!(found.is_ok(), expected, "{options} {user}");
+        }
+    }
+
+    #[test]
+    fn a_certificate_allows_what_it_says() {
+        let map = |entries: &[(&str, &str)]| {
+            let entries = entries.iter();
+            entries
+                .map(|(name, value)| (name.to_string(), value.to_string()))
+                .collect::<BTreeMap<_, _>>()
+        };
+        let read = |critical: &[(&str, &str)], extensions: &[(&str, &str)]| {
+            KeyOptions::of_certificate(&map(critical), &map(extensions), peer("10.0.0.1"))
+        };
+        let bare = read(&[], &[]).unwrap();
+        assert!(!bare.tty && !bare.forwarding && bare.command.is_none());
+        let full = read(
+            &[("force-command", "ls"), ("source-address", "10.0.0.0/8")],
+            &[("permit-pty", ""), ("permit-port-forwarding", ""), ("x@y", "")],
+        )
+        .unwrap();
+        assert!(full.tty && full.forwarding);
+        for bad in [("source-address", "192.0.2.0/24"), ("verify-required", "")] {
+            assert!(read(&[bad], &[]).is_err(), "{bad:?}");
+        }
+        let line = |text| KeyOptions::parse(text).unwrap();
+        let both = full.clone().and(line("no-pty")).unwrap();
+        assert!(!both.tty && both.forwarding && both.command.as_deref() == Some("ls"));
+        assert!(full.clone().and(line("command=\"ls\"")).is_ok());
+        assert!(full.and(line("command=\"id\"")).is_err());
     }
 
     #[test]
@@ -1071,7 +1254,9 @@ mod tests {
     fn described_rules_are_the_rules() {
         let text = "AuthorizedKeysFile a b\nDenyUsers x\nAllowUsers y z@10.0.0.0/8\n\
             PermitRootLogin forced-commands-only\nForceCommand echo # a\nChrootDirectory %h\n\
-            PermitTTY no\nAllowTcpForwarding local\nPermitOpen [::1]:80 *:*\nPermitListen none";
+            PermitTTY no\nAllowTcpForwarding local\nPermitOpen [::1]:80 *:*\nPermitListen none\n\
+            TrustedUserCAKeys /ca\nAuthorizedPrincipalsFile /p/%u\nRevokedKeys none\n\
+            AuthorizedKeysCommand /bin/keys %u\nAuthorizedKeysCommandUser nobody";
         let first = rules(text);
         assert_eq!(rules(&first.describe().join("\n")), first);
     }

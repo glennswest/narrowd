@@ -372,8 +372,8 @@ struct RemoteForwardEvent {
 struct ExecutorState {
     writer: Arc<Mutex<ControlWriter>>,
     hello: Option<ExecutorHello>,
-    accounts: Option<AccountPolicy>,
-    used_sessions: UsedSessions,
+    accounts: Option<Arc<AccountPolicy>>,
+    used_sessions: Arc<Mutex<UsedSessions>>,
     remote_forwards: HashMap<u64, tokio::task::JoinHandle<()>>,
 }
 
@@ -420,7 +420,7 @@ pub async fn run_from_control_stdin() -> Result<()> {
         writer,
         hello: None,
         accounts: None,
-        used_sessions: UsedSessions::default(),
+        used_sessions: Arc::default(),
         remote_forwards: HashMap::new(),
     };
 
@@ -433,23 +433,48 @@ pub async fn run_from_control_stdin() -> Result<()> {
                 peer,
                 key,
             } => {
-                let result = state
-                    .accounts()
-                    .and_then(|policy| policy.check_key(&user, peer, &key));
-                state.send_request_result(request_id, result.map(|_| ResponseDetail::Empty))?;
+                let policy = state.accounts()?;
+                let writer = Arc::clone(&state.writer);
+                // This can wait for a command, and others must not wait for that.
+                tokio::spawn(async move {
+                    let result = policy.check_key(&user, peer, &key).await;
+                    let result = result.map(|_| ResponseDetail::Empty);
+                    if let Err(err) = answer_request(&writer, request_id, result) {
+                        debug!("no answer to a key check: {err:#}");
+                    }
+                });
             }
             ExecutorRequest::OpenLogin {
                 request_id,
                 user,
                 peer,
                 proof,
-            } => match state.open_login(&user, peer, &proof) {
-                Ok((detail, control)) => state.send_response(
-                    &ExecutorResponse::RequestOk { request_id, detail },
-                    Some(control),
-                )?,
-                Err(err) => state.send_request_result(request_id, Err(err))?,
-            },
+            } => {
+                let policy = state.accounts()?;
+                let used = Arc::clone(&state.used_sessions);
+                let writer = Arc::clone(&state.writer);
+                let exec_mode = state
+                    .hello
+                    .as_ref()
+                    .context("executor received a request before startup completed")?
+                    .exec_mode;
+                tokio::spawn(async move {
+                    let opened = match policy.check_login(&user, peer, &proof, &used).await {
+                        Ok(approved) => open_login(approved, exec_mode),
+                        Err(err) => Err(err),
+                    };
+                    let answered = match opened {
+                        Ok((detail, control)) => writer.lock().unwrap().send(
+                            &ExecutorResponse::RequestOk { request_id, detail },
+                            Some(control),
+                        ),
+                        Err(err) => answer_request(&writer, request_id, Err(err)),
+                    };
+                    if let Err(err) = answered {
+                        debug!("no answer to a login: {err:#}");
+                    }
+                });
+            }
             ExecutorRequest::Hello(hello) => {
                 if state.hello.is_some() {
                     anyhow::bail!("the settings of an executor cannot be changed");
@@ -1039,6 +1064,110 @@ impl Drop for ExecutorClientInner {
 
 // ─── Unix ExecutorState (runs inside the child executor process) ──────────────
 
+/// Start an executor that becomes the user before it does anything else.
+#[cfg(unix)]
+fn open_login(approved: Approved, exec_mode: ExecMode) -> Result<(ResponseDetail, OwnedFd)> {
+    let Approved {
+        account,
+        limits,
+        chroot,
+    } = approved;
+    let (control, child_fd) = socketpair(
+        AddressFamily::Unix,
+        SockType::SeqPacket,
+        None,
+        SockFlag::empty(),
+    )
+    .context("failed to create the login's control socket")?;
+    set_cloexec(&control)?;
+    set_cloexec(&child_fd)?;
+    let search = if account.uid.is_root() {
+        "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+    } else {
+        "/usr/local/bin:/usr/bin:/bin:/usr/local/sbin:/usr/sbin:/sbin"
+    };
+    // Our `scp` for the old protocol, for a system that has no other.
+    let own = std::env::current_exe()
+        .ok()
+        .and_then(|program| Some(program.parent()?.join("bin")))
+        .filter(|own| own.is_absolute() && own.join("scp").exists())
+        .map_or_else(String::new, |own| format!(":{}", own.display()));
+    // The running program, even when an upgrade has replaced its file: a newer
+    // one may speak another control protocol.
+    let running = PathBuf::from("/proc/self/exe");
+    let program = if running.exists() || running.is_symlink() {
+        running
+    } else {
+        executor_program(None)?.into()
+    };
+    let mut command = Command::new(program);
+    command
+        .arg("--internal-executor")
+        .arg("--internal-user")
+        .arg(&account.name);
+    if let Some(chroot) = &chroot {
+        command.arg("--internal-chroot").arg(chroot);
+    }
+    let mut child = command
+        .env_clear()
+        .env("PATH", format!("{search}{own}"))
+        .current_dir("/")
+        .stdin(Stdio::from(child_fd))
+        .spawn()
+        .context("failed to start the login's executor")?;
+    tokio::spawn(async move {
+        let _ = child.wait().await;
+    });
+    let seen = match &chroot {
+        Some(chroot) => chroot.join(account.home.strip_prefix("/").unwrap_or(&account.home)),
+        None => account.home.clone(),
+    };
+    let home_dir = if seen.is_dir() {
+        account.home.clone()
+    } else {
+        PathBuf::from("/")
+    };
+    let hello = ExecutorRequest::Hello(ExecutorHello {
+        home_dir,
+        shell: account.shell.clone(),
+        exec_mode,
+        login_shell: true,
+        limits: limits.clone(),
+        env: [
+            ("HOME", account.home.display().to_string()),
+            ("USER", account.name.clone()),
+            ("LOGNAME", account.name.clone()),
+            ("SHELL", account.shell.display().to_string()),
+        ]
+        .map(|(name, value)| (name.to_string(), value))
+        .into(),
+    });
+    let mut writer = ControlWriter { fd: control };
+    writer.send(&hello, None)?;
+    let detail = ResponseDetail::Login {
+        home_dir: account.home,
+        shell: account.shell,
+        limits,
+    };
+    Ok((detail, writer.fd))
+}
+
+#[cfg(unix)]
+fn answer_request(
+    writer: &Mutex<ControlWriter>,
+    request_id: u64,
+    result: Result<ResponseDetail>,
+) -> Result<()> {
+    let response = match result {
+        Ok(detail) => ExecutorResponse::RequestOk { request_id, detail },
+        Err(err) => ExecutorResponse::RequestErr {
+            request_id,
+            message: format!("{err:#}"),
+        },
+    };
+    writer.lock().unwrap().send(&response, None)
+}
+
 #[cfg(unix)]
 impl ExecutorState {
     fn hello(&self) -> Result<&ExecutorHello> {
@@ -1050,9 +1179,9 @@ impl ExecutorState {
             .ok_or_else(|| anyhow!("executor received a request before startup completed"))
     }
 
-    fn accounts(&self) -> Result<&AccountPolicy> {
+    fn accounts(&self) -> Result<Arc<AccountPolicy>> {
         self.accounts
-            .as_ref()
+            .clone()
             .ok_or_else(|| anyhow!("this executor decides about no logins"))
     }
 
@@ -1062,110 +1191,8 @@ impl ExecutorState {
         if self.accounts.is_some() {
             anyhow::bail!("the settings of an executor cannot be changed");
         }
-        self.accounts = Some(accounts);
+        self.accounts = Some(Arc::new(accounts));
         Ok(())
-    }
-
-    /// Start an executor that becomes the user before it does anything else.
-    fn open_login(
-        &mut self,
-        user: &str,
-        peer: IpAddr,
-        proof: &LoginProof,
-    ) -> Result<(ResponseDetail, OwnedFd)> {
-        let mut used = std::mem::take(&mut self.used_sessions);
-        let checked = self
-            .accounts()
-            .and_then(|policy| policy.check_login(user, peer, proof, &mut used));
-        self.used_sessions = used;
-        let Approved {
-            account,
-            limits,
-            chroot,
-        } = checked?;
-        let exec_mode = self
-            .hello
-            .as_ref()
-            .ok_or_else(|| anyhow!("executor received a request before startup completed"))?
-            .exec_mode;
-        let (control, child_fd) = socketpair(
-            AddressFamily::Unix,
-            SockType::SeqPacket,
-            None,
-            SockFlag::empty(),
-        )
-        .context("failed to create the login's control socket")?;
-        set_cloexec(&control)?;
-        set_cloexec(&child_fd)?;
-        let search = if account.uid.is_root() {
-            "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
-        } else {
-            "/usr/local/bin:/usr/bin:/bin:/usr/local/sbin:/usr/sbin:/sbin"
-        };
-        // Our `scp` for the old protocol, for a system that has no other.
-        let own = std::env::current_exe()
-            .ok()
-            .and_then(|program| Some(program.parent()?.join("bin")))
-            .filter(|own| own.is_absolute() && own.join("scp").exists())
-            .map_or_else(String::new, |own| format!(":{}", own.display()));
-        // The running program, even when an upgrade has replaced its file: a newer
-        // one may speak another control protocol.
-        let running = PathBuf::from("/proc/self/exe");
-        let program = if running.exists() || running.is_symlink() {
-            running
-        } else {
-            executor_program(None)?.into()
-        };
-        let mut command = Command::new(program);
-        command
-            .arg("--internal-executor")
-            .arg("--internal-user")
-            .arg(&account.name);
-        if let Some(chroot) = &chroot {
-            command.arg("--internal-chroot").arg(chroot);
-        }
-        let mut child = command
-            .env_clear()
-            .env("PATH", format!("{search}{own}"))
-            .current_dir("/")
-            .stdin(Stdio::from(child_fd))
-            .spawn()
-            .context("failed to start the login's executor")?;
-        tokio::spawn(async move {
-            let _ = child.wait().await;
-        });
-        let seen = match &chroot {
-            Some(chroot) => chroot.join(account.home.strip_prefix("/").unwrap_or(&account.home)),
-            None => account.home.clone(),
-        };
-        let home_dir = if seen.is_dir() {
-            account.home.clone()
-        } else {
-            PathBuf::from("/")
-        };
-        let hello = ExecutorRequest::Hello(ExecutorHello {
-            home_dir,
-            shell: account.shell.clone(),
-            exec_mode,
-            login_shell: true,
-            limits: limits.clone(),
-            env: [
-                ("HOME", account.home.display().to_string()),
-                ("USER", account.name.clone()),
-                ("LOGNAME", account.name.clone()),
-                ("SHELL", account.shell.display().to_string()),
-            ]
-            .map(|(name, value)| (name.to_string(), value))
-            .into(),
-        });
-        let mut writer = ControlWriter { fd: control };
-        writer.send(&hello, None)?;
-        let detail = ResponseDetail::Login {
-            home_dir: account.home,
-            shell: account.shell,
-            limits,
-        };
-        Ok((detail, writer.fd))
     }
 
     fn send_response(
@@ -1177,18 +1204,7 @@ impl ExecutorState {
     }
 
     fn send_request_result(&self, request_id: u64, result: Result<ResponseDetail>) -> Result<()> {
-        match result {
-            Ok(detail) => {
-                self.send_response(&ExecutorResponse::RequestOk { request_id, detail }, None)
-            }
-            Err(err) => self.send_response(
-                &ExecutorResponse::RequestErr {
-                    request_id,
-                    message: format!("{err:#}"),
-                },
-                None,
-            ),
-        }
+        answer_request(&self.writer, request_id, result)
     }
 
     async fn start_process(
@@ -2904,7 +2920,7 @@ mod windows_tests {
             writer: Arc::new(Mutex::new(ControlWriter { fd: control })),
             hello: None,
             accounts: None,
-            used_sessions: UsedSessions::default(),
+            used_sessions: Arc::default(),
             remote_forwards: HashMap::new(),
         };
         let policy = |file: &str| AccountPolicy {

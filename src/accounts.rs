@@ -10,17 +10,22 @@ use std::net::IpAddr;
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::process::Stdio;
+use std::sync::Mutex;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, bail};
 use nix::fcntl::OFlag;
 use nix::unistd::{Gid, Group, Uid, User};
 use russh::keys::signature::Verifier;
 use russh::keys::ssh_encoding::{Decode, Encode, Reader};
-use russh::keys::ssh_key::{Algorithm, PublicKey, Signature};
+use russh::keys::ssh_key::{Algorithm, Certificate, HashAlg, PublicKey, Signature};
 use serde::{Deserialize, Serialize};
+use tokio::io::AsyncReadExt;
 
-use crate::rules::{self, KeyOptions, Limits, MatchBlock, RootLogin, Rules};
+use crate::rules::{
+    self, Attempt, KeyOptions, Limits, MatchBlock, RootLogin, Rules, unless_none,
+};
 
 pub const DEFAULT_KEYS_FILES: [&str; 2] = [".ssh/authorized_keys", ".ssh/authorized_keys2"];
 
@@ -42,6 +47,9 @@ pub struct AccountPolicy {
 /// Sessions that are remembered so that none logs in twice.
 const MAX_SESSIONS: usize = 65_536;
 
+/// For `AuthorizedKeysCommand`. A login has less time than that by default.
+const COMMAND_TIME: Duration = Duration::from_secs(10);
+
 /// Without it no account expires. A file that cannot be read refuses the login.
 #[cfg(not(test))]
 const SHADOW: &str = "/etc/shadow";
@@ -58,9 +66,49 @@ pub struct LoginProof {
     pub signature: Vec<u8>,
 }
 
+/// What a client logs in with.
+enum Credential {
+    Key(PublicKey),
+    Certificate(Box<Certificate>),
+}
+
+const CERTIFICATE: &str = "-cert-v01@openssh.com";
+
+impl Credential {
+    fn read(blob: &[u8]) -> Result<Self> {
+        let name = String::decode(&mut &blob[..])?;
+        Ok(if name.ends_with(CERTIFICATE) {
+            Self::Certificate(Box::new(Certificate::from_bytes(blob)?))
+        } else {
+            Self::Key(PublicKey::from_bytes(blob)?)
+        })
+    }
+
+    /// The key that the client has to have.
+    fn key(&self) -> PublicKey {
+        match self {
+            Self::Key(key) => key.clone(),
+            Self::Certificate(certificate) => {
+                PublicKey::new(certificate.public_key().clone(), "")
+            }
+        }
+    }
+}
+
+/// Reject SHA-1, and key types that are not used here.
+fn check_algorithm(key: &Algorithm, signature: &Algorithm) -> Result<()> {
+    if *signature == (Algorithm::Rsa { hash: None }) {
+        bail!("signature algorithm not allowed");
+    }
+    if !crate::sshd::is_user_key_algorithm_allowed(key) {
+        bail!("key algorithm not allowed");
+    }
+    Ok(())
+}
+
 impl LoginProof {
-    /// The key that signed this login of this user.
-    fn verify(&self, user: &str) -> Result<PublicKey> {
+    /// The key or certificate, as it was sent, that this user has signed a login with.
+    fn verify(&self, user: &str) -> Result<Vec<u8>> {
         // The longest exchange hash is SHA-512.
         if !(20..=64).contains(&self.session_id.len()) {
             bail!("no session identifier");
@@ -73,7 +121,7 @@ impl LoginProof {
         let method = String::decode(reader)?;
         let signed = u8::decode(reader)?;
         let algorithm = String::decode(reader)?;
-        let key = Vec::<u8>::decode(reader)?;
+        let blob = Vec::<u8>::decode(reader)?;
         // 50 is SSH_MSG_USERAUTH_REQUEST.
         if !reader.is_finished()
             || (kind, signed) != (50, 1)
@@ -85,19 +133,17 @@ impl LoginProof {
         if name != user {
             bail!("signed for another user");
         }
-        let algorithm = Algorithm::new(&algorithm)?;
-        // SHA-1.
-        if algorithm == (Algorithm::Rsa { hash: None }) {
-            bail!("signature algorithm not allowed");
-        }
+        let credential = Credential::read(&blob)?;
+        let algorithm = match credential {
+            Credential::Key(_) => Algorithm::new(&algorithm)?,
+            Credential::Certificate(_) => Algorithm::new_certificate(&algorithm)?,
+        };
+        let key = credential.key();
+        check_algorithm(&key.algorithm(), &algorithm)?;
         let mut signature = self.signature.as_slice();
         let decoded = Signature::decode(&mut signature)?;
         if !signature.is_empty() || decoded.algorithm() != algorithm {
             bail!("the signature has another algorithm than the request");
-        }
-        let key = PublicKey::from_bytes(&key)?;
-        if !crate::sshd::is_user_key_algorithm_allowed(&key.algorithm()) {
-            bail!("key algorithm not allowed");
         }
         let mut message = Vec::new();
         self.session_id.as_slice().encode(&mut message)?;
@@ -105,7 +151,7 @@ impl LoginProof {
         if Verifier::verify(&key, &message, &decoded).is_err() {
             bail!("wrong signature");
         }
-        Ok(key)
+        Ok(blob)
     }
 }
 
@@ -227,24 +273,39 @@ impl AccountPolicy {
     /// The account that a client has proved to be allowed to use. The process that
     /// asks reads the network, so nothing it says is taken on trust, and one
     /// signature opens one login.
-    pub fn check_login(
+    pub async fn check_login(
         &self,
         name: &str,
         peer: IpAddr,
         proof: &LoginProof,
-        used: &mut UsedSessions,
+        used: &Mutex<UsedSessions>,
     ) -> Result<Approved> {
-        let key = proof.verify(name)?;
-        let approved = self.check_key(name, peer, &key.to_bytes()?)?;
-        used.claim(&proof.session_id)?;
+        let credential = proof.verify(name)?;
+        let approved = self.check_key(name, peer, &credential).await?;
+        used.lock().unwrap().claim(&proof.session_id)?;
         Ok(approved)
     }
 
     /// Whether the user approved the key, and for what. The reason is for the log
     /// only.
-    pub fn check_key(&self, name: &str, peer: IpAddr, key: &[u8]) -> Result<Approved> {
+    pub async fn check_key(&self, name: &str, peer: IpAddr, blob: &[u8]) -> Result<Approved> {
         let (account, rules) = self.account(name, peer)?;
-        let options = self.find_key(&account, &rules, peer, key)?;
+        let credential = Credential::read(blob)?;
+        let key = credential.key().to_bytes()?;
+        self.check_revoked(&rules, &key)?;
+        let attempt = Attempt {
+            user: name,
+            peer,
+            now: now(),
+            certificate: None,
+        };
+        let options = match &credential {
+            Credential::Key(_) => self.find_key(&account, &rules, attempt, &key, blob).await?,
+            Credential::Certificate(certificate) => {
+                self.find_authority(&account, &rules, attempt, certificate, blob)
+                    .await?
+            }
+        };
         let limits = rules.limits(&self.limits, options);
         if account.uid.is_root()
             && rules.root_login == Some(RootLogin::ForcedCommandsOnly)
@@ -263,22 +324,212 @@ impl AccountPolicy {
         })
     }
 
-    fn find_key(
+    fn check_revoked(&self, rules: &Rules, key: &[u8]) -> Result<()> {
+        let Some(path) = unless_none(&rules.revoked_keys) else {
+            return Ok(());
+        };
+        // A list that cannot be read may have the key in it.
+        let text = self
+            .read_own(Path::new(path))
+            .with_context(|| format!("RevokedKeys {path}"))?;
+        for line in key_lines(&text) {
+            let own = PublicKey::from_openssh(line)
+                .with_context(|| format!("RevokedKeys {path} has a line that is no key"))?;
+            if own.to_bytes()? == key {
+                bail!("the key is in RevokedKeys");
+            }
+        }
+        Ok(())
+    }
+
+    /// Whether somebody whom the administrator or the user trusts has signed the
+    /// certificate for this login.
+    async fn find_authority(
         &self,
         account: &Account,
         rules: &Rules,
-        peer: IpAddr,
+        attempt: Attempt<'_>,
+        certificate: &Certificate,
+        blob: &[u8],
+    ) -> Result<KeyOptions> {
+        if !certificate.cert_type().is_user() {
+            bail!("a certificate for hosts");
+        }
+        if !(certificate.valid_after()..certificate.valid_before()).contains(&attempt.now) {
+            bail!("the certificate is not valid now");
+        }
+        let names = certificate.valid_principals();
+        if names.is_empty() {
+            bail!("a certificate for everybody");
+        }
+        let authority = PublicKey::new(certificate.signature_key().clone(), "");
+        check_algorithm(&authority.algorithm(), &certificate.signature().algorithm())?;
+        certificate
+            .verify_signature()
+            .context("the certificate has a wrong signature")?;
+        let authority = authority.to_bytes()?;
+        self.check_revoked(rules, &authority)?;
+        let own = KeyOptions::of_certificate(
+            certificate.critical_options(),
+            certificate.extensions(),
+            attempt.peer,
+        )?;
+        if let Some(path) = unless_none(&rules.user_authorities) {
+            let text = self
+                .read_own(Path::new(path))
+                .with_context(|| format!("TrustedUserCAKeys {path}"))?;
+            let trusted = key_lines(&text)
+                .filter_map(|line| PublicKey::from_openssh(line).ok()?.to_bytes().ok())
+                .any(|key| key == authority);
+            if trusted {
+                match unless_none(&rules.principals_file) {
+                    None if names.iter().any(|name| *name == account.name) => return Ok(own),
+                    None => {}
+                    Some(pattern) => {
+                        if let Some(options) =
+                            self.find_principal(pattern, account, attempt, names)?
+                        {
+                            return own.and(options);
+                        }
+                    }
+                }
+            }
+        }
+        let attempt = Attempt {
+            certificate: Some(names),
+            ..attempt
+        };
+        let line = self
+            .find_key(account, rules, attempt, &authority, blob)
+            .await?;
+        own.and(line)
+    }
+
+    /// The options of the first name of the certificate in a principals file.
+    fn find_principal(
+        &self,
+        pattern: &str,
+        account: &Account,
+        attempt: Attempt<'_>,
+        names: &[String],
+    ) -> Result<Option<KeyOptions>> {
+        let path = account.home.join(expand(pattern, account)?);
+        let Some(text) = self
+            .read_keys(&path, account)
+            .with_context(|| format!("AuthorizedPrincipalsFile {}", path.display()))?
+        else {
+            return Ok(None);
+        };
+        let mut refused = None;
+        for line in key_lines(&text).take(self.max_entries) {
+            let (options, name) = line
+                .rsplit_once(char::is_whitespace)
+                .unwrap_or(("", line));
+            if names.iter().any(|own| own == name) {
+                match attempt.other_options(options.trim_end()) {
+                    Ok(options) => return Ok(Some(options)),
+                    Err(err) => refused = Some(err),
+                }
+            }
+        }
+        refused.map_or(Ok(None), Err)
+    }
+
+    /// A file of the administrator.
+    fn read_own(&self, path: &Path) -> Result<String> {
+        only_root_changes(path)?;
+        let mut text = String::new();
+        File::open(path)?
+            .take(self.max_size as u64 + 1)
+            .read_to_string(&mut text)?;
+        if text.len() > self.max_size {
+            bail!("larger than {} bytes", self.max_size);
+        }
+        Ok(text)
+    }
+
+    /// What `AuthorizedKeysCommand` prints for this login.
+    async fn ask_command(
+        &self,
+        line: &str,
+        rules: &Rules,
+        account: &Account,
+        blob: &[u8],
+    ) -> Result<String> {
+        let name = unless_none(&rules.keys_command_user).context("no AuthorizedKeysCommandUser")?;
+        let runs_as = User::from_name(name)?.with_context(|| format!("no user {name}"))?;
+        let mut words = line.split_whitespace();
+        let program = Path::new(words.next().context("no command")?);
+        only_root_changes(program)?;
+        let mut arguments = words
+            .map(|word| command_argument(word, account, blob))
+            .collect::<Result<Vec<_>>>()?;
+        if arguments.is_empty() {
+            arguments.push(account.name.clone());
+        }
+        // As another user the groups of this process are dropped as well.
+        let mut child = tokio::process::Command::new(program)
+            .args(arguments)
+            .env_clear()
+            .env("PATH", "/usr/bin:/bin:/usr/sbin:/sbin")
+            .current_dir("/")
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .uid(runs_as.uid.as_raw())
+            .gid(runs_as.gid.as_raw())
+            .kill_on_drop(true)
+            .spawn()?;
+        let output = child.stdout.take().context("no output")?;
+        let answer = async {
+            let mut text = Vec::new();
+            let mut output = output.take(self.max_size as u64 + 1);
+            output.read_to_end(&mut text).await?;
+            if text.len() > self.max_size {
+                bail!("printed more than {} bytes", self.max_size);
+            }
+            let status = child.wait().await?;
+            if !status.success() {
+                bail!("ended with {status}");
+            }
+            Ok(String::from_utf8_lossy(&text).into_owned())
+        };
+        tokio::time::timeout(COMMAND_TIME, answer)
+            .await
+            .context("took too long")?
+    }
+
+    /// The options of the key in what the command prints and in the user's files.
+    /// `offered` is what the client logs in with: the key itself, or the certificate
+    /// that the key has signed.
+    async fn find_key(
+        &self,
+        account: &Account,
+        rules: &Rules,
+        attempt: Attempt<'_>,
         key: &[u8],
+        offered: &[u8],
     ) -> Result<KeyOptions> {
         let defaults = DEFAULT_KEYS_FILES.map(String::from);
         let mut problems = Vec::new();
+        if let Some(line) = unless_none(&rules.keys_command) {
+            let found = self
+                .ask_command(line, rules, account, offered)
+                .await
+                .and_then(|text| approval(&text, key, self.max_entries, attempt));
+            match found {
+                Ok(Some(options)) => return Ok(options),
+                Ok(None) => {}
+                Err(err) => problems.push(format!("AuthorizedKeysCommand: {err:#}")),
+            }
+        }
         for pattern in rules.keys_files.as_deref().unwrap_or(&defaults) {
             if pattern == "none" {
                 continue;
             }
             let path = account.home.join(expand(pattern, account)?);
             match self.read_keys(&path, account) {
-                Ok(Some(text)) => match approval(&text, key, self.max_entries, peer, now()) {
+                Ok(Some(text)) => match approval(&text, key, self.max_entries, attempt) {
                     Ok(Some(options)) => return Ok(options),
                     Ok(None) => {}
                     Err(err) => problems.push(format!("{}: {err:#}", path.display())),
@@ -354,17 +605,62 @@ fn chroot_path(pattern: &str, account: &Account) -> Result<PathBuf> {
     let path = expand(pattern, account)?;
     let path = fs::canonicalize(&path)
         .with_context(|| format!("no ChrootDirectory {}", path.display()))?;
-    for directory in path.ancestors() {
-        let found = fs::metadata(directory)?;
-        if !found.is_dir() || found.uid() != 0 || found.mode() & 0o022 != 0 {
-            bail!(
-                "ChrootDirectory {}: {} is not a directory that only root can change",
-                path.display(),
-                directory.display()
-            );
+    if !path.is_dir() {
+        bail!("ChrootDirectory {} is not a directory", path.display());
+    }
+    only_root_changes(&path)?;
+    Ok(path)
+}
+
+/// Whether that is so for the file and every directory above it.
+fn only_root_changes(path: &Path) -> Result<()> {
+    for part in fs::canonicalize(path)?.ancestors() {
+        let found = fs::metadata(part)?;
+        if found.uid() != 0 || found.mode() & 0o022 != 0 {
+            bail!("others than root can change {}", part.display());
         }
     }
-    Ok(path)
+    Ok(())
+}
+
+/// The `%` sequences of `AuthorizedKeysCommand`.
+fn command_argument(word: &str, account: &Account, blob: &[u8]) -> Result<String> {
+    let mut argument = String::new();
+    let mut rest = word.chars();
+    while let Some(letter) = rest.next() {
+        if letter != '%' {
+            argument.push(letter);
+            continue;
+        }
+        let key = || Credential::read(blob).map(|credential| credential.key());
+        // The key as in a keys file: its type and its data.
+        let text = |place: usize| -> Result<String> {
+            let line = match Credential::read(blob)? {
+                Credential::Key(key) => key.to_openssh()?,
+                Credential::Certificate(certificate) => certificate.to_openssh()?,
+            };
+            let word = line.split_whitespace().nth(place);
+            Ok(word.context("unusable key")?.to_string())
+        };
+        match rest.next() {
+            Some('%') => argument.push('%'),
+            Some('u') => argument.push_str(&account.name),
+            Some('U') => argument.push_str(&account.uid.to_string()),
+            Some('h') => argument.push_str(account.home.to_str().context("unusable home")?),
+            Some('t') => argument.push_str(&text(0)?),
+            Some('k') => argument.push_str(&text(1)?),
+            Some('f') => argument.push_str(&key()?.fingerprint(HashAlg::Sha256).to_string()),
+            _ => bail!("unknown % sequence in {word}"),
+        }
+    }
+    Ok(argument)
+}
+
+/// The lines that are neither empty nor a comment.
+fn key_lines(text: &str) -> impl Iterator<Item = &str> {
+    text.lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty() && !line.starts_with('#'))
 }
 
 /// OpenSSH's StrictModes: nobody but root and the user may be able to change the
@@ -395,21 +691,17 @@ fn approval(
     text: &str,
     key: &[u8],
     max_entries: usize,
-    peer: IpAddr,
-    now: u64,
+    attempt: Attempt<'_>,
 ) -> Result<Option<KeyOptions>> {
     let is_key = |text: &str| PublicKey::from_openssh(text).is_ok();
     let mut refused = None;
-    for (options, own) in text
-        .lines()
-        .map(str::trim)
-        .filter(|line| !line.is_empty() && !line.starts_with('#'))
+    for (options, own) in key_lines(text)
         .take(max_entries)
         .filter_map(|line| rules::split_key_line(line, is_key))
     {
         let own = PublicKey::from_openssh(&own)?;
         if own.to_bytes().is_ok_and(|own| own == key) {
-            match rules::key_options(options, peer, now) {
+            match attempt.key_options(options) {
                 Ok(options) => return Ok(Some(options)),
                 Err(err) => refused = Some(err),
             }
@@ -466,6 +758,12 @@ mod tests {
     use tempfile::TempDir;
 
     const PEER: IpAddr = IpAddr::V4(std::net::Ipv4Addr::LOCALHOST);
+    const ATTEMPT: Attempt = Attempt {
+        user: "admin",
+        peer: PEER,
+        now: 0,
+        certificate: None,
+    };
     const KEY: &str =
         "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAILM+rvN+ot98qgEN796jTiQfZfG1KaT0PtFDJ/XFSqti";
     const OTHER: &str =
@@ -540,7 +838,7 @@ mod tests {
             let key = new_key(algorithm.clone());
             let good = proof(&key, &[7; 32], "admin");
             let signer = good.verify("admin").unwrap();
-            assert_eq!(signer.key_data(), key.public_key().key_data());
+            assert_eq!(signer, key.public_key().to_bytes().unwrap());
             assert!(good.verify("root").is_err());
 
             // The network process can change anything, but cannot sign.
@@ -589,8 +887,8 @@ mod tests {
         assert!(refused.to_string().contains("not a login"));
     }
 
-    #[test]
-    fn a_signature_opens_one_login() {
+    #[tokio::test]
+    async fn a_signature_opens_one_login() {
         // The user who runs the test, with a home and a shell that exist.
         let user = User::from_uid(nix::unistd::getuid()).unwrap().unwrap();
         let root = TempDir::new().unwrap();
@@ -601,22 +899,18 @@ mod tests {
         policy.rules.keys_files = Some(vec![keys.to_str().unwrap().to_string()]);
         policy.strict_modes = false;
         policy.shell = Some("/bin/sh".into());
-        let mut used = UsedSessions::default();
-        let mut login = |key: &russh::keys::PrivateKey, session: u8| {
-            policy.check_login(
-                &user.name,
-                PEER,
-                &proof(key, &[session; 32], &user.name),
-                &mut used,
-            )
+        let used = Mutex::new(UsedSessions::default());
+        let login = async |key: &russh::keys::PrivateKey, session: u8| {
+            let proof = proof(key, &[session; 32], &user.name);
+            policy.check_login(&user.name, PEER, &proof, &used).await
         };
-        assert_eq!(login(&key, 1).unwrap().account.uid, user.uid);
-        let again = login(&key, 1).unwrap_err();
+        assert_eq!(login(&key, 1).await.unwrap().account.uid, user.uid);
+        let again = login(&key, 1).await.unwrap_err();
         assert!(again.to_string().contains("before"), "{again:#}");
-        assert!(login(&key, 2).is_ok());
+        assert!(login(&key, 2).await.is_ok());
         // A stranger's own signature is good, and nobody approved the key.
-        assert!(login(&new_key(Algorithm::Ed25519), 3).is_err());
-        assert!(login(&key, 3).is_ok());
+        assert!(login(&new_key(Algorithm::Ed25519), 3).await.is_err());
+        assert!(login(&key, 3).await.is_ok());
     }
 
     #[test]
@@ -634,7 +928,7 @@ mod tests {
     #[test]
     fn one_bad_line_does_not_disable_the_others() {
         let text = format!("# note\n\nnot a key\nssh-ed25519 AAAA\n{KEY} a\n{KEY} again\n");
-        let find = |key| approval(&text, &blob(key), 16, PEER, 0).unwrap();
+        let find = |key| approval(&text, &blob(key), 16, ATTEMPT).unwrap();
         assert!(find(KEY).is_some());
         assert!(find(OTHER).is_none());
     }
@@ -643,7 +937,7 @@ mod tests {
     fn a_key_with_options_is_approved_for_what_they_allow() {
         // cloud-init writes such a line for root when it disables its login.
         let text = format!("no-pty,command=\"echo 'Please login as admin'\" {KEY}\n{OTHER}\n");
-        let find = |text: &str, key| approval(text, &blob(key), 16, PEER, 0);
+        let find = |text: &str, key| approval(text, &blob(key), 16, ATTEMPT);
         let options = find(&text, KEY).unwrap().unwrap();
         assert_eq!(
             options.command.as_deref(),
@@ -762,5 +1056,99 @@ mod tests {
             policy.rules.root_login = Some(value);
             assert_eq!(policy.account("root", PEER).is_ok(), allowed, "{value:?}");
         }
+    }
+
+    fn certificate(
+        authority: &russh::keys::PrivateKey,
+        key: &russh::keys::PrivateKey,
+        names: &[&str],
+        kind: russh::keys::ssh_key::certificate::CertType,
+        times: (u64, u64),
+    ) -> Certificate {
+        let mut builder = russh::keys::ssh_key::certificate::Builder::new(
+            vec![7; 32],
+            key.public_key().key_data().clone(),
+            times.0,
+            times.1,
+        )
+        .unwrap();
+        builder.cert_type(kind).unwrap();
+        if names.is_empty() {
+            builder.all_principals_valid().unwrap();
+        }
+        for name in names {
+            builder.valid_principal(*name).unwrap();
+        }
+        builder.extension("permit-pty", "").unwrap();
+        builder.sign(authority).unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_certificate_needs_an_authority_that_the_user_trusts() {
+        use russh::keys::ssh_key::certificate::CertType;
+        let user = User::from_uid(nix::unistd::getuid()).unwrap().unwrap();
+        let root = TempDir::new().unwrap();
+        let keys = root.path().join("keys");
+        let authority = new_key(Algorithm::Ed25519);
+        let key = new_key(Algorithm::Ed25519);
+        let line = authority.public_key().to_openssh().unwrap();
+        let mut policy = policy();
+        policy.rules.keys_files = Some(vec![keys.to_str().unwrap().to_string()]);
+        policy.strict_modes = false;
+        policy.shell = Some("/bin/sh".into());
+        let always = (0, now() + 3600);
+        let check = async |certificate: Certificate| {
+            let blob = certificate.to_bytes().unwrap();
+            policy.check_key(&user.name, PEER, &blob).await
+        };
+        let name = user.name.as_str();
+        let good = || certificate(&authority, &key, &["x", name], CertType::User, always);
+
+        // The authority's key alone is for itself.
+        fs::write(&keys, &line).unwrap();
+        assert!(check(good()).await.is_err());
+        fs::write(&keys, format!("cert-authority {line}")).unwrap();
+        let limits = check(good()).await.unwrap().limits;
+        assert!(limits.tty && !limits.local_forwarding);
+        let bare = authority.public_key().to_bytes().unwrap();
+        assert!(policy.check_key(name, PEER, &bare).await.is_err());
+
+        let other = new_key(Algorithm::Ed25519);
+        for (what, bad) in [
+            ("authority", certificate(&other, &key, &[name], CertType::User, always)),
+            ("name", certificate(&authority, &key, &["x"], CertType::User, always)),
+            ("no name", certificate(&authority, &key, &[], CertType::User, always)),
+            ("kind", certificate(&authority, &key, &[name], CertType::Host, always)),
+            ("past", certificate(&authority, &key, &[name], CertType::User, (0, 1000))),
+            (
+                "future",
+                certificate(
+                    &authority,
+                    &key,
+                    &[name],
+                    CertType::User,
+                    (always.1, always.1 + 1),
+                ),
+            ),
+        ] {
+            assert!(check(bad).await.is_err(), "{what}");
+        }
+        let mut blob = good().to_bytes().unwrap();
+        // In the signature, which is the end.
+        *blob.last_mut().unwrap() ^= 1;
+        assert!(policy.check_key(name, PEER, &blob).await.is_err());
+        fs::write(&keys, format!("cert-authority,principals=\"x\" {line}")).unwrap();
+        assert!(check(good()).await.is_ok());
+    }
+
+    #[test]
+    fn arguments_of_the_keys_command() {
+        let admin = account(Path::new("/home/admin"));
+        let argument = |word| command_argument(word, &admin, &blob(KEY));
+        assert_eq!(argument("a%%%u:%h").unwrap(), "a%admin:/home/admin");
+        let line = format!("{} {}", argument("%t").unwrap(), argument("%k").unwrap());
+        assert_eq!(line, KEY);
+        assert!(argument("%f").unwrap().starts_with("SHA256:"));
+        assert!(argument("%x").is_err() && argument("%").is_err());
     }
 }
