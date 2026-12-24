@@ -15,7 +15,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use log::info;
-use russh::server::Msg;
+use russh::server::{Handle, Msg};
 use russh::{Channel, ChannelMsg, ChannelReadHalf, ChannelWriteHalf};
 use tokio::sync::mpsc::{self, Permit};
 use tokio::sync::oneshot;
@@ -23,6 +23,7 @@ use tokio::time::Instant;
 
 use crate::executor::{ProcessInput, ProcessOutput};
 use crate::rules::Limits;
+use crate::sshd::AgentLink;
 
 pub const VARIABLE: &str = "STORMSSH_RESUME";
 /// How much output is kept after it was sent. It may be lost with the link: up to the
@@ -121,6 +122,8 @@ struct Entry {
     started: u64,
     attached: Arc<AtomicBool>,
     orders: mpsc::Sender<Order>,
+    /// Leads to the agent of the client that is there.
+    agent: Option<Arc<AgentLink>>,
 }
 
 #[derive(Default)]
@@ -140,6 +143,7 @@ pub struct Program {
     pub command: Option<String>,
     /// How long it waits for a client that has lost its connection.
     pub time: Duration,
+    pub agent: Option<Arc<AgentLink>>,
     /// Lives as long as the session.
     pub _login: Arc<dyn Send + Sync>,
 }
@@ -174,7 +178,7 @@ impl Sessions {
         token: String,
         channel: Channel<Msg>,
         peer: String,
-        program: Program,
+        mut program: Program,
     ) {
         let (orders, received) = mpsc::channel(4);
         let attached = Arc::new(AtomicBool::new(true));
@@ -191,6 +195,7 @@ impl Sessions {
                     .map_or(0, |since| since.as_secs()),
                 attached: Arc::clone(&attached),
                 orders,
+                agent: program.agent.take(),
             };
             let id = entry.id;
             table.entries.insert(key.clone(), entry);
@@ -234,12 +239,13 @@ impl Sessions {
         (token, received): (String, u64),
         channel: Channel<Msg>,
         peer: String,
+        agent: Option<Handle>,
     ) -> bool {
-        let orders = {
+        let (orders, link) = {
             let table = self.table();
             let entry = table.entries.get(&(user.to_string(), token));
             match entry.filter(|entry| entry.limits == *limits) {
-                Some(entry) => entry.orders.clone(),
+                Some(entry) => (entry.orders.clone(), entry.agent.clone()),
                 None => return false,
             }
         };
@@ -250,7 +256,12 @@ impl Sessions {
             peer,
             done,
         };
-        orders.send(Order::Attach(attachment)).await.is_ok() && answer.await.unwrap_or(false)
+        let is_back =
+            orders.send(Order::Attach(attachment)).await.is_ok() && answer.await.unwrap_or(false);
+        if let (true, Some(link), Some(agent)) = (is_back, link, agent) {
+            link.redirect(agent);
+        }
+        is_back
     }
 
     /// A line for each session: its number, whether a client is there, when it began
@@ -550,6 +561,7 @@ mod tests {
             started: 9,
             attached: Arc::default(),
             orders,
+            agent: None,
         };
         let key = ("admin".to_string(), TOKEN.to_string());
         sessions.table().entries.insert(key, entry);

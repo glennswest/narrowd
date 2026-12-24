@@ -71,11 +71,16 @@ A client that asks for it can lose its link, log in again from any address, and 
 
 - The client sends `STORMSSH_RESUME` as an environment variable before it starts the session: `start TOKEN`, and to come back `attach TOKEN COUNT`. The daemon answers with a failure if it will not do that, as OpenSSH does for an unknown variable.
 - Nothing is lost or doubled: `COUNT` is how much output the client has, and the answer begins with how much input arrived. The daemon keeps the last 4 MiB that it sent, and 4 MiB more while nobody is there. Then the program waits.
+- The way to the client's agent, if it was allowed, leads to the agent of the client that came back.
 - To come back takes a login as the same user with the same limits, so a key with a forced command does not reach the session of another key. The token alone opens nothing.
 - A session without a client ends after `SessionResumeTime` (default `1h`; `0` turns all this off). One that the client closes ends at once. A user has at most 64 of them, and none survives a restart of the daemon.
 - The subsystem `sessions@stormssh` lists the user's sessions, and ` end NUMBER` behind the name ends one. Root sees those of all users.
 
 The first process holds these sessions, like all others, so its known limit counts for them too.
+
+## Agent forwarding
+
+`ssh -A` works if `AllowAgentForwarding` and the options of the key or certificate allow it. The login's own helper makes the socket, in a new directory under `/tmp` that only its user can enter, and sets `SSH_AUTH_SOCK` itself, so that the network process cannot name another one. Each connection to the socket becomes a channel to the client.
 
 ## The old scp protocol
 

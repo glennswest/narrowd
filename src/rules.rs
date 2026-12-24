@@ -100,6 +100,8 @@ pub struct Limits {
     pub sftp: bool,
     pub local_forwarding: bool,
     pub remote_forwarding: bool,
+    /// Whether processes here may use the agent of the client.
+    pub agent: bool,
     pub gateway_ports: bool,
     /// Runs instead of whatever the client asks for.
     pub command: Option<String>,
@@ -116,6 +118,7 @@ impl Default for Limits {
             sftp: true,
             local_forwarding: true,
             remote_forwarding: true,
+            agent: true,
             gateway_ports: false,
             command: None,
             open: Vec::new(),
@@ -231,6 +234,7 @@ pub struct Rules {
     sftp: Option<bool>,
     local_forwarding: Option<bool>,
     remote_forwarding: Option<bool>,
+    agent: Option<bool>,
     gateway_ports: Option<bool>,
     open: Option<Vec<Place>>,
     listen: Option<Vec<Place>>,
@@ -292,6 +296,7 @@ impl Rules {
                 self.remote_forwarding = Some(remote);
             }
             "allowremoteforwarding" => self.remote_forwarding = Some(yes()?),
+            "allowagentforwarding" => self.agent = Some(yes()?),
             "gatewayports" => self.gateway_ports = Some(yes()?),
             "permitopen" => self.open = Some(places(values, false)?),
             "permitlisten" => self.listen = Some(places(values, true)?),
@@ -311,7 +316,7 @@ impl Rules {
         }
         fill!(keys_files allow_users deny_users allow_groups deny_groups root_login command
             chroot user_authorities principals_file revoked_keys keys_command keys_command_user
-            tty exec sftp local_forwarding remote_forwarding gateway_ports open listen);
+            tty exec sftp local_forwarding remote_forwarding agent gateway_ports open listen);
     }
 
     /// The limits of a login under these rules and the options of its key.
@@ -329,6 +334,7 @@ impl Rules {
                 && key.forwarding,
             remote_forwarding: self.remote_forwarding.unwrap_or(defaults.remote_forwarding)
                 && key.forwarding,
+            agent: self.agent.unwrap_or(defaults.agent) && key.agent,
             gateway_ports: self.gateway_ports.unwrap_or(defaults.gateway_ports),
             command: forced.or(key.command),
             open: self.open.iter().cloned().collect(),
@@ -423,6 +429,7 @@ impl Rules {
         // The second line sets the other direction again.
         add("AllowTcpForwarding", yes(self.local_forwarding));
         add("AllowRemoteForwarding", yes(self.remote_forwarding));
+        add("AllowAgentForwarding", yes(self.agent));
         add("GatewayPorts", yes(self.gateway_ports));
         add("PermitOpen", places(&self.open));
         add("PermitListen", places(&self.listen));
@@ -700,6 +707,7 @@ pub struct KeyOptions {
     principals: Option<String>,
     tty: bool,
     forwarding: bool,
+    agent: bool,
     pub command: Option<String>,
     open: Vec<Place>,
     listen: Vec<Place>,
@@ -714,6 +722,7 @@ impl Default for KeyOptions {
             principals: None,
             tty: true,
             forwarding: true,
+            agent: true,
             command: None,
             open: Vec::new(),
             listen: Vec::new(),
@@ -734,16 +743,17 @@ impl KeyOptions {
                 ("restrict", None) => {
                     options.tty = false;
                     options.forwarding = false;
+                    options.agent = false;
                 }
                 ("pty", None) => options.tty = true,
                 ("no-pty", None) => options.tty = false,
                 ("port-forwarding", None) => options.forwarding = true,
                 ("no-port-forwarding", None) => options.forwarding = false,
+                ("agent-forwarding", None) => options.agent = true,
+                ("no-agent-forwarding", None) => options.agent = false,
                 // What they are about does not exist in this server.
                 (
-                    "agent-forwarding"
-                    | "no-agent-forwarding"
-                    | "x11-forwarding"
+                    "x11-forwarding"
                     | "no-x11-forwarding"
                     | "user-rc"
                     | "no-user-rc"
@@ -786,6 +796,7 @@ impl KeyOptions {
         let mut options = Self {
             tty: extensions.contains_key("permit-pty"),
             forwarding: extensions.contains_key("permit-port-forwarding"),
+            agent: extensions.contains_key("permit-agent-forwarding"),
             ..Self::default()
         };
         for (name, value) in critical {
@@ -820,6 +831,7 @@ impl KeyOptions {
     pub fn and(mut self, other: Self) -> Result<Self> {
         self.tty &= other.tty;
         self.forwarding &= other.forwarding;
+        self.agent &= other.agent;
         if self.command.is_some() && other.command.is_some() && self.command != other.command {
             bail!("the certificate and the user want different commands");
         }
@@ -1133,17 +1145,21 @@ mod tests {
             KeyOptions::of_certificate(&map(critical), &map(extensions), peer("10.0.0.1"))
         };
         let bare = read(&[], &[]).unwrap();
-        assert!(!bare.tty && !bare.forwarding && bare.command.is_none());
+        assert!(!bare.tty && !bare.forwarding && !bare.agent && bare.command.is_none());
         let full = read(
             &[("force-command", "ls"), ("source-address", "10.0.0.0/8")],
             &[
                 ("permit-pty", ""),
                 ("permit-port-forwarding", ""),
+                ("permit-agent-forwarding", ""),
                 ("x@y", ""),
             ],
         )
         .unwrap();
-        assert!(full.tty && full.forwarding);
+        assert!(full.tty && full.forwarding && full.agent);
+        assert!(!KeyOptions::parse("restrict").unwrap().agent);
+        assert!(KeyOptions::parse("restrict,agent-forwarding").unwrap().agent);
+        assert!(!limits(&rules("AllowAgentForwarding no"), "").agent);
         for bad in [("source-address", "192.0.2.0/24"), ("verify-required", "")] {
             assert!(read(&[bad], &[]).is_err(), "{bad:?}");
         }

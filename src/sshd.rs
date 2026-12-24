@@ -785,6 +785,8 @@ struct PendingChannel {
     pty: Option<PtyRequest>,
     env: BTreeMap<String, String>,
     resume: Option<Wish>,
+    /// The client offers its agent to what runs here.
+    agent: bool,
 }
 
 #[derive(Clone)]
@@ -808,6 +810,30 @@ struct ClientHandler {
     preauth: PreauthContext,
     pending_channels: HashMap<ChannelId, PendingChannel>,
     remote_forwards: HashMap<ForwardKey, RemoteForwardHandle>,
+    agent: Option<Arc<AgentLink>>,
+}
+
+/// The way from this login's processes to the agent of its client. It lasts as long
+/// as the connection, or as a session that outlives that.
+pub(crate) struct AgentLink {
+    token: u64,
+    executor: ExecutorClient,
+}
+
+impl AgentLink {
+    pub(crate) fn redirect(&self, client: server::Handle) {
+        self.executor.redirect_agent(self.token, client);
+    }
+}
+
+impl Drop for AgentLink {
+    fn drop(&mut self) {
+        let (token, executor) = (self.token, self.executor.clone());
+        // Without a runtime the daemon is about to end, and its helpers with it.
+        if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+            runtime.spawn(async move { executor.cancel_agent(token).await });
+        }
+    }
 }
 
 impl ClientHandler {
@@ -828,6 +854,7 @@ impl ClientHandler {
             preauth,
             pending_channels: HashMap::new(),
             remote_forwards: HashMap::new(),
+            agent: None,
         }
     }
 
@@ -1081,6 +1108,7 @@ impl server::Handler for ClientHandler {
                 pty: None,
                 env: connection_env(self.peer, self.local),
                 resume: None,
+                agent: false,
             },
         );
         reply.accept().await;
@@ -1219,13 +1247,23 @@ impl server::Handler for ClientHandler {
         Ok(())
     }
 
+    async fn agent_request(
+        &mut self,
+        channel: ChannelId,
+        _session: &mut Session,
+    ) -> Result<bool, Self::Error> {
+        let is_allowed = self.login()?.limits.agent;
+        self.channel_mut(channel)?.agent = is_allowed;
+        Ok(is_allowed)
+    }
+
     async fn shell_request(
         &mut self,
         channel: ChannelId,
         session: &mut Session,
     ) -> Result<(), Self::Error> {
         let pending = self.take_channel(channel)?;
-        match self.launch_shell(pending).await {
+        match self.launch_shell(pending, session.handle()).await {
             Ok(()) => {
                 session.channel_success(channel)?;
             }
@@ -1250,7 +1288,7 @@ impl server::Handler for ClientHandler {
 
         let pending = self.take_channel(channel)?;
         let command = String::from_utf8_lossy(data).to_string();
-        match self.launch_exec(pending, command).await {
+        match self.launch_exec(pending, command, session.handle()).await {
             Ok(()) => {
                 session.channel_success(channel)?;
             }
@@ -1280,7 +1318,8 @@ impl server::Handler for ClientHandler {
             let sessions = self.state.sessions.clone();
             let order = order.trim().to_string();
             tokio::spawn(async move {
-                if let Err(err) = manage_sessions(&sessions, &login.username, &order, &channel).await
+                if let Err(err) =
+                    manage_sessions(&sessions, &login.username, &order, &channel).await
                 {
                     debug!("no answer about sessions: {err:#}");
                 }
@@ -1294,7 +1333,7 @@ impl server::Handler for ClientHandler {
         }
 
         let pending = self.take_channel(channel)?;
-        match self.launch_subsystem(pending).await {
+        match self.launch_subsystem(pending, session.handle()).await {
             Ok(()) => {
                 session.channel_success(channel)?;
             }
@@ -1433,26 +1472,39 @@ async fn manage_sessions(
 }
 
 impl ClientHandler {
-    async fn launch_shell(&self, pending: PendingChannel) -> Result<()> {
+    async fn launch_shell(
+        &mut self,
+        pending: PendingChannel,
+        client: server::Handle,
+    ) -> Result<()> {
         if self.login()?.limits.only_sftp() {
             return self.launch_sftp(pending).await;
         }
-        self.launch_process(pending, None).await
+        self.launch_process(pending, None, client).await
     }
 
-    async fn launch_exec(&self, pending: PendingChannel, command: String) -> Result<()> {
+    async fn launch_exec(
+        &mut self,
+        pending: PendingChannel,
+        command: String,
+        client: server::Handle,
+    ) -> Result<()> {
         if self.login()?.limits.only_sftp() {
             return self.launch_sftp(pending).await;
         }
-        self.launch_process(pending, Some(command)).await
+        self.launch_process(pending, Some(command), client).await
     }
 
-    async fn launch_subsystem(&self, pending: PendingChannel) -> Result<()> {
+    async fn launch_subsystem(
+        &mut self,
+        pending: PendingChannel,
+        client: server::Handle,
+    ) -> Result<()> {
         let limits = &self.login()?.limits;
         if limits.command.is_some() && !limits.only_sftp() {
             // The executor puts the forced command in the place of this one.
             return self
-                .launch_process(pending, Some(INTERNAL_SFTP.to_string()))
+                .launch_process(pending, Some(INTERNAL_SFTP.to_string()), client)
                 .await;
         }
         self.launch_sftp(pending).await
@@ -1468,7 +1520,24 @@ impl ClientHandler {
         Ok(())
     }
 
-    async fn launch_process(&self, pending: PendingChannel, command: Option<String>) -> Result<()> {
+    /// The socket for the agent, which all channels of the connection share.
+    async fn agent_link(&mut self, client: server::Handle) -> Option<Arc<AgentLink>> {
+        if self.agent.is_none() {
+            let executor = self.login().ok()?.executor.clone();
+            match executor.start_agent(client).await {
+                Ok(token) => self.agent = Some(Arc::new(AgentLink { token, executor })),
+                Err(err) => warn!("no socket for the client's agent: {err:#}"),
+            }
+        }
+        self.agent.clone()
+    }
+
+    async fn launch_process(
+        &mut self,
+        pending: PendingChannel,
+        command: Option<String>,
+        client: server::Handle,
+    ) -> Result<()> {
         let login = self.login()?;
         let (user, limits) = (&login.username, &login.limits);
         let peer = peer_label(self.peer);
@@ -1477,7 +1546,14 @@ impl ClientHandler {
                 let place = (token, received);
                 let sessions = &self.state.sessions;
                 if !sessions
-                    .attach(user, limits, place, pending.channel, peer)
+                    .attach(
+                        user,
+                        limits,
+                        place,
+                        pending.channel,
+                        peer,
+                        pending.agent.then_some(client),
+                    )
                     .await
                 {
                     anyhow::bail!("the session is gone, or its output is");
@@ -1487,6 +1563,11 @@ impl ClientHandler {
             Some(Wish::Start(token)) => Some(token),
             None => None,
         };
+        let agent = if pending.agent {
+            self.agent_link(client).await
+        } else {
+            None
+        };
         let request = ProcessRequest {
             pty: pending.pty.as_ref().map(to_executor_pty_request),
             env: build_child_env(
@@ -1495,6 +1576,7 @@ impl ClientHandler {
                 pending.pty.as_ref().map(|pty| pty.term.as_str()),
             ),
             command: command.clone(),
+            agent: agent.as_ref().map(|agent| agent.token),
         };
         let stream = login.executor.start_process(request).await?;
         let Some(token) = token else {
@@ -1511,6 +1593,7 @@ impl ClientHandler {
             outputs,
             command,
             time: self.state.config.session_resume_time,
+            agent,
             _login: login.clone(),
         };
         self.state

@@ -101,6 +101,8 @@ pub struct ProcessRequest {
     pub pty: Option<SerializablePtyRequest>,
     pub env: BTreeMap<String, String>,
     pub command: Option<String>,
+    /// The token of the socket that leads to the client's agent.
+    pub agent: Option<u64>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -301,6 +303,16 @@ enum ExecutorRequest {
         request_id: u64,
         token: u64,
     },
+    /// Make a socket for the client's agent. Its connections come back like those
+    /// of a remote forward.
+    StartAgent {
+        request_id: u64,
+        token: u64,
+    },
+    CancelAgent {
+        request_id: u64,
+        token: u64,
+    },
 }
 
 #[cfg(unix)]
@@ -375,6 +387,66 @@ struct ExecutorState {
     accounts: Option<Arc<AccountPolicy>>,
     used_sessions: Arc<Mutex<UsedSessions>>,
     remote_forwards: HashMap<u64, tokio::task::JoinHandle<()>>,
+    agents: HashMap<u64, AgentSocket>,
+}
+
+/// A socket in a directory of the user's own, for `SSH_AUTH_SOCK`.
+#[cfg(unix)]
+struct AgentSocket {
+    path: PathBuf,
+    task: tokio::task::JoinHandle<()>,
+}
+
+#[cfg(unix)]
+impl AgentSocket {
+    fn start(token: u64, writer: Arc<Mutex<ControlWriter>>) -> Result<Self> {
+        use std::os::unix::fs::DirBuilderExt;
+        let mut name = [0; 8];
+        getrandom::fill(&mut name).context("no random numbers")?;
+        let directory = PathBuf::from(format!("/tmp/ssh-{:016x}", u64::from_ne_bytes(name)));
+        // Fails if there is anything of that name.
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&directory)
+            .with_context(|| directory.display().to_string())?;
+        let path = directory.join("agent");
+        let listener = match tokio::net::UnixListener::bind(&path) {
+            Ok(listener) => listener,
+            Err(err) => {
+                let _ = std::fs::remove_dir(&directory);
+                return Err(err).with_context(|| path.display().to_string());
+            }
+        };
+        let task = tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                let Ok(stream) = stream.into_std() else {
+                    continue;
+                };
+                let event = ExecutorResponse::RemoteForwardIncoming {
+                    token,
+                    originator_address: String::new(),
+                    originator_port: 0,
+                };
+                let sent = writer.lock().unwrap().send(&event, Some(stream.into()));
+                if let Err(err) = sent {
+                    debug!("cannot pass on a connection to the agent: {err:#}");
+                    break;
+                }
+            }
+        });
+        Ok(Self { path, task })
+    }
+}
+
+#[cfg(unix)]
+impl Drop for AgentSocket {
+    fn drop(&mut self) {
+        self.task.abort();
+        let _ = std::fs::remove_file(&self.path);
+        if let Some(directory) = self.path.parent() {
+            let _ = std::fs::remove_dir(directory);
+        }
+    }
 }
 
 // ─── Unix executor entry point (child process) ───────────────────────────────
@@ -422,6 +494,7 @@ pub async fn run_from_control_stdin() -> Result<()> {
         accounts: None,
         used_sessions: Arc::default(),
         remote_forwards: HashMap::new(),
+        agents: HashMap::new(),
     };
 
     while let Some((request, attached_fd)) = request_rx.recv().await {
@@ -516,6 +589,14 @@ pub async fn run_from_control_stdin() -> Result<()> {
                 let result = state.cancel_remote_forward(token);
                 state.send_request_result(request_id, result.map(|_| ResponseDetail::Empty))?;
             }
+            ExecutorRequest::StartAgent { request_id, token } => {
+                let result = state.start_agent(token);
+                state.send_request_result(request_id, result.map(|_| ResponseDetail::Empty))?;
+            }
+            ExecutorRequest::CancelAgent { request_id, token } => {
+                state.agents.remove(&token);
+                state.send_request_result(request_id, Ok(ResponseDetail::Empty))?;
+            }
         }
     }
 
@@ -541,8 +622,8 @@ struct ExecutorClientInner {
 #[derive(Clone)]
 struct RemoteForwardRegistration {
     session_handle: server::Handle,
-    connected_address: String,
-    connected_port: u32,
+    /// The address and the port that the client asked for. None is its agent.
+    connected: Option<(String, u32)>,
 }
 
 #[cfg(unix)]
@@ -918,8 +999,7 @@ impl ExecutorClient {
             } => {
                 let registration = RemoteForwardRegistration {
                     session_handle,
-                    connected_address,
-                    connected_port: u32::from(bound_port),
+                    connected: Some((connected_address, u32::from(bound_port))),
                 };
                 self.inner
                     .remote_forwards
@@ -938,6 +1018,42 @@ impl ExecutorClient {
                 "unexpected executor response to remote-forward request: {other:?}"
             )),
         }
+    }
+
+    /// Make a socket that leads to the agent of this client. The answer is its token.
+    pub async fn start_agent(&self, session_handle: server::Handle) -> Result<u64> {
+        let token = self.inner.next_forward_token();
+        // Before the socket is there, so that no connection comes too early.
+        self.redirect_agent(token, session_handle);
+        let request_id = self.inner.next_request_id();
+        let request = ExecutorRequest::StartAgent { request_id, token };
+        match self.inner.request(request, None).await {
+            Ok(ExecutorResponse::RequestOk { .. }) => Ok(token),
+            other => {
+                self.inner.remote_forwards.lock().unwrap().remove(&token);
+                match other? {
+                    ExecutorResponse::RequestErr { message, .. } => Err(anyhow!(message)),
+                    other => Err(anyhow!("unexpected executor response: {other:?}")),
+                }
+            }
+        }
+    }
+
+    /// From now on it leads to the agent of another client.
+    pub fn redirect_agent(&self, token: u64, session_handle: server::Handle) {
+        let registration = RemoteForwardRegistration {
+            session_handle,
+            connected: None,
+        };
+        let mut registrations = self.inner.remote_forwards.lock().unwrap();
+        registrations.insert(token, registration);
+    }
+
+    pub async fn cancel_agent(&self, token: u64) -> Result<()> {
+        self.inner.remote_forwards.lock().unwrap().remove(&token);
+        let request_id = self.inner.next_request_id();
+        let request = ExecutorRequest::CancelAgent { request_id, token };
+        self.inner.request(request, None).await.map(|_| ())
     }
 
     pub async fn cancel_remote_forward(&self, token: u64) -> Result<()> {
@@ -1214,6 +1330,11 @@ impl ExecutorState {
     ) -> Result<()> {
         let hello = self.hello()?.clone();
         hello.admit(&mut request)?;
+        // The process that asks knows only the token, and cannot name another socket.
+        if let Some(agent) = request.agent.and_then(|token| self.agents.get(&token)) {
+            let path = agent.path.display().to_string();
+            request.env.insert("SSH_AUTH_SOCK".to_string(), path);
+        }
         let Some(service_fd) = attached_fd else {
             anyhow::bail!("missing Unix service stream for process request");
         };
@@ -1316,6 +1437,15 @@ impl ExecutorState {
         }
 
         Ok(bound_port)
+    }
+
+    fn start_agent(&mut self, token: u64) -> Result<()> {
+        if !self.hello()?.limits.agent {
+            anyhow::bail!("agent forwarding is not allowed for this login");
+        }
+        let socket = AgentSocket::start(token, Arc::clone(&self.writer))?;
+        self.agents.insert(token, socket);
+        Ok(())
     }
 
     fn cancel_remote_forward(&mut self, token: u64) -> Result<()> {
@@ -1465,12 +1595,25 @@ async fn dispatch_remote_forward_event(
         .cloned()
         .ok_or_else(|| anyhow!("unknown remote-forward token {}", event.token))?;
 
+    let Some((connected_address, connected_port)) = registration.connected else {
+        let stream = unix_stream_from_fd(event.stream_fd)?;
+        // The client may be slow, or gone. Other connections do not wait for it.
+        tokio::spawn(async move {
+            match registration.session_handle.channel_open_agent().await {
+                Ok(channel) => {
+                    let _ = proxy_byte_streams(channel.into_stream(), stream).await;
+                }
+                Err(err) => debug!("the client's agent cannot be reached: {err}"),
+            }
+        });
+        return Ok(());
+    };
     let stream = tcp_stream_from_fd(event.stream_fd)?;
     let channel = registration
         .session_handle
         .channel_open_forwarded_tcpip(
-            registration.connected_address,
-            registration.connected_port,
+            connected_address,
+            connected_port,
             event.originator_address,
             event.originator_port,
         )
@@ -1593,6 +1736,16 @@ impl ExecutorClient {
             }
         });
         Ok(parent)
+    }
+
+    pub async fn start_agent(&self, _session_handle: server::Handle) -> Result<u64> {
+        anyhow::bail!("agent forwarding is not supported on this system")
+    }
+
+    pub fn redirect_agent(&self, _token: u64, _session_handle: server::Handle) {}
+
+    pub async fn cancel_agent(&self, _token: u64) -> Result<()> {
+        Ok(())
     }
 
     pub async fn start_remote_forward(
@@ -2469,7 +2622,9 @@ fn request_id(request: &ExecutorRequest) -> Option<u64> {
         | ExecutorRequest::StartSftp { request_id }
         | ExecutorRequest::ConnectTcp { request_id, .. }
         | ExecutorRequest::StartRemoteForward { request_id, .. }
-        | ExecutorRequest::CancelRemoteForward { request_id, .. } => Some(*request_id),
+        | ExecutorRequest::CancelRemoteForward { request_id, .. }
+        | ExecutorRequest::StartAgent { request_id, .. }
+        | ExecutorRequest::CancelAgent { request_id, .. } => Some(*request_id),
     }
 }
 
@@ -2534,6 +2689,7 @@ mod tests {
                 pty,
                 env: BTreeMap::from([("PATH".to_string(), "/usr/bin:/bin".to_string())]),
                 command: Some(command.to_string()),
+                agent: None,
             },
         )
     }
@@ -2809,6 +2965,7 @@ mod windows_tests {
             }),
             env: BTreeMap::new(),
             command: None,
+            agent: None,
         };
 
         start_pty_process_service(hello, request, service_stream)
@@ -2921,6 +3078,7 @@ mod windows_tests {
             accounts: None,
             used_sessions: Arc::default(),
             remote_forwards: HashMap::new(),
+            agents: HashMap::new(),
         };
         let policy = |file: &str| AccountPolicy {
             rules: Rules {
@@ -2986,6 +3144,7 @@ mod windows_tests {
             pty: None,
             env: BTreeMap::new(),
             command: Some("cmd /c echo executor-ok".to_string()),
+            agent: None,
         };
 
         start_piped_process_service(hello, request, service_stream)

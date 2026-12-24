@@ -201,6 +201,7 @@ pub struct AppConfig {
     pub sftp_enabled: bool,
     pub allow_tcp_forwarding: bool,
     pub allow_remote_forwarding: bool,
+    pub allow_agent_forwarding: bool,
     pub gateway_ports: bool,
     pub max_unauth_connections_global: usize,
     pub max_unauth_connections_per_ip: usize,
@@ -298,6 +299,7 @@ impl AppConfig {
             sftp_enabled: true,
             allow_tcp_forwarding: true,
             allow_remote_forwarding: true,
+            allow_agent_forwarding: true,
             gateway_ports: false,
             max_unauth_connections_global: 16,
             max_unauth_connections_per_ip: 3,
@@ -460,6 +462,11 @@ impl AppConfig {
                 "allowremoteforwarding" => {
                     self.allow_remote_forwarding = parse_bool(values[0]).with_context(|| {
                         format!("invalid AllowRemoteForwarding on line {line_number}")
+                    })?;
+                }
+                "allowagentforwarding" => {
+                    self.allow_agent_forwarding = parse_bool(values[0]).with_context(|| {
+                        format!("invalid AllowAgentForwarding on line {line_number}")
                     })?;
                 }
                 "gatewayports" => {
@@ -677,6 +684,7 @@ impl AppConfig {
             sftp: self.sftp_enabled,
             local_forwarding: self.allow_tcp_forwarding,
             remote_forwarding: self.allow_remote_forwarding,
+            agent: self.allow_agent_forwarding,
             gateway_ports: self.gateway_ports,
             ..Limits::default()
         }
@@ -777,6 +785,7 @@ impl AppConfig {
         add("SftpEnabled", yes(self.sftp_enabled));
         add("AllowTcpForwarding", yes(self.allow_tcp_forwarding));
         add("AllowRemoteForwarding", yes(self.allow_remote_forwarding));
+        add("AllowAgentForwarding", yes(self.allow_agent_forwarding));
         add("GatewayPorts", yes(self.gateway_ports));
         let full = self.max_unauth_connections_global;
         let startups = if self.startups_begin < full {
@@ -858,9 +867,11 @@ impl AppConfig {
         #[cfg(unix)]
         if let Some(accounts) = accounts {
             let mut rules = accounts.rules.clone();
-            rules
-                .keys_files
-                .get_or_insert_with(|| crate::executor::DEFAULT_KEYS_FILES.map(String::from).to_vec());
+            rules.keys_files.get_or_insert_with(|| {
+                crate::executor::DEFAULT_KEYS_FILES
+                    .map(String::from)
+                    .to_vec()
+            });
             lines.extend(rules.describe());
             // Last, because a block goes on to the next one.
             for block in &accounts.blocks {
