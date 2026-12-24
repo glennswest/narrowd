@@ -25,11 +25,11 @@ NewConnectionsBurstPerIp 4
 LoginGraceTime 15s
 ClientBannerTimeout 5s
 KexStartTimeout 5s
-MaxAuthAttempts 4
+MaxAuthTries 4
 AuthRejectionTime 2s
-AuthFailureBanThreshold 8
-AuthFailureBanWindow 10m
-AuthFailureBanDuration 15m
+PerSourcePenalties authfail:5s grace-exceeded:10s crash:10s max:1h
+PerSourceNetBlockSize 32:64
+ServerVersion ssh
 InactivityTimeout 15m
 KeepaliveInterval 30s
 KeepaliveMax 3

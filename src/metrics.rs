@@ -39,7 +39,7 @@ impl ServerMetrics {
         *counters.entry(reason).or_default() += 1;
     }
 
-    pub fn record_auth_failure(&self, peer_ip: Option<IpAddr>, temporary_ban_issued: bool) {
+    pub fn record_auth_failure(&self, peer_ip: Option<IpAddr>) {
         if let Some(peer_ip) = peer_ip {
             let mut counters = self
                 .inner
@@ -56,12 +56,10 @@ impl ServerMetrics {
                     .fetch_add(1, Ordering::Relaxed);
             }
         }
+    }
 
-        if temporary_ban_issued {
-            self.inner
-                .temporary_bans_issued
-                .fetch_add(1, Ordering::Relaxed);
-        }
+    pub fn record_penalty(&self) {
+        self.inner.penalties_issued.fetch_add(1, Ordering::Relaxed);
     }
 
     pub fn record_preauth_timeout(&self) {
@@ -113,7 +111,7 @@ impl ServerMetrics {
             rejected_connections_by_reason,
             auth_failures_by_ip,
             auth_failure_ip_overflow: self.inner.auth_failure_ip_overflow.load(Ordering::Relaxed),
-            temporary_bans_issued: self.inner.temporary_bans_issued.load(Ordering::Relaxed),
+            penalties_issued: self.inner.penalties_issued.load(Ordering::Relaxed),
             preauth_timeouts: self.inner.preauth_timeouts.load(Ordering::Relaxed),
             malformed_packet_disconnects: self
                 .inner
@@ -138,7 +136,7 @@ struct MetricsState {
     auth_failures_by_ip: Mutex<HashMap<IpAddr, u64>>,
     max_auth_failure_ips: usize,
     auth_failure_ip_overflow: AtomicU64,
-    temporary_bans_issued: AtomicU64,
+    penalties_issued: AtomicU64,
     preauth_timeouts: AtomicU64,
     malformed_packet_disconnects: AtomicU64,
     authorized_keys_reload_successes: AtomicU64,
@@ -153,7 +151,7 @@ impl MetricsState {
             auth_failures_by_ip: Mutex::new(HashMap::new()),
             max_auth_failure_ips,
             auth_failure_ip_overflow: AtomicU64::new(0),
-            temporary_bans_issued: AtomicU64::new(0),
+            penalties_issued: AtomicU64::new(0),
             preauth_timeouts: AtomicU64::new(0),
             malformed_packet_disconnects: AtomicU64::new(0),
             authorized_keys_reload_successes: AtomicU64::new(0),
@@ -169,7 +167,7 @@ pub struct MetricsSnapshot {
     pub rejected_connections_by_reason: BTreeMap<String, u64>,
     pub auth_failures_by_ip: BTreeMap<String, u64>,
     pub auth_failure_ip_overflow: u64,
-    pub temporary_bans_issued: u64,
+    pub penalties_issued: u64,
     pub preauth_timeouts: u64,
     pub malformed_packet_disconnects: u64,
     pub authorized_keys_reload_successes: u64,
@@ -187,8 +185,9 @@ mod tests {
 
         metrics.preauth_connection_opened();
         metrics.record_rejected_connection("banner-timeout");
-        metrics.record_auth_failure(Some(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2))), false);
-        metrics.record_auth_failure(Some(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2))), true);
+        metrics.record_auth_failure(Some(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2))));
+        metrics.record_auth_failure(Some(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2))));
+        metrics.record_penalty();
         metrics.record_preauth_timeout();
         metrics.record_malformed_disconnect();
         metrics.record_cache_reload_success();
@@ -204,7 +203,7 @@ mod tests {
             Some(&1)
         );
         assert_eq!(snapshot.auth_failures_by_ip.get("10.0.0.2"), Some(&2));
-        assert_eq!(snapshot.temporary_bans_issued, 1);
+        assert_eq!(snapshot.penalties_issued, 1);
         assert_eq!(snapshot.preauth_timeouts, 1);
         assert_eq!(snapshot.malformed_packet_disconnects, 1);
         assert_eq!(snapshot.authorized_keys_reload_successes, 1);
@@ -215,8 +214,8 @@ mod tests {
     fn bounds_auth_failure_ips_and_tracks_overflow() {
         let metrics = ServerMetrics::new(1);
 
-        metrics.record_auth_failure(Some(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1))), false);
-        metrics.record_auth_failure(Some(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2))), false);
+        metrics.record_auth_failure(Some(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1))));
+        metrics.record_auth_failure(Some(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2))));
 
         let snapshot = metrics.snapshot();
         assert_eq!(snapshot.auth_failures_by_ip.len(), 1);
