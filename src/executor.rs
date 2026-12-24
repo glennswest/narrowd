@@ -51,6 +51,8 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::process::{ChildStdin, Command};
 use tokio::sync::{mpsc, oneshot};
 
+#[cfg(unix)]
+pub use crate::accounts::{AccountPolicy, DEFAULT_KEYS_FILES, become_user};
 use crate::config::ExecMode;
 use crate::sftp::LocalSftp;
 
@@ -151,6 +153,19 @@ struct ExecutorHello {
     home_dir: PathBuf,
     shell: PathBuf,
     exec_mode: ExecMode,
+    /// Start an interactive shell as a login shell.
+    login_shell: bool,
+}
+
+impl ExecutorHello {
+    /// `-l` is an error for some other programs that are used as a shell.
+    fn starts_login_shell(&self) -> bool {
+        self.login_shell
+            && matches!(
+                self.shell.file_name().and_then(|name| name.to_str()),
+                Some("ash" | "bash" | "brush" | "dash" | "fish" | "ksh" | "sh" | "zsh")
+            )
+    }
 }
 
 pub struct StartedRemoteForward {
@@ -164,6 +179,18 @@ pub struct StartedRemoteForward {
 #[derive(Clone, Debug, Deserialize, Serialize)]
 enum ExecutorRequest {
     Hello(ExecutorHello),
+    /// Makes this executor the one that decides about logins. It then runs
+    /// nothing itself, but starts one executor for each login, as its user.
+    Accounts(AccountPolicy),
+    CheckKey {
+        request_id: u64,
+        user: String,
+        key: Vec<u8>,
+    },
+    OpenLogin {
+        request_id: u64,
+        user: String,
+    },
     StartProcess {
         request_id: u64,
         request: ProcessRequest,
@@ -208,10 +235,23 @@ enum ExecutorResponse {
 }
 
 #[cfg(unix)]
-#[derive(Clone, Copy, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 enum ResponseDetail {
     Empty,
     BoundPort(u16),
+    /// The control socket of the login's executor is attached.
+    Login {
+        home_dir: PathBuf,
+        shell: PathBuf,
+    },
+}
+
+/// An authenticated user's own executor.
+#[cfg(unix)]
+pub struct OpenedLogin {
+    pub executor: ExecutorClient,
+    pub home_dir: PathBuf,
+    pub shell: PathBuf,
 }
 
 #[cfg(unix)]
@@ -242,6 +282,7 @@ struct RemoteForwardEvent {
 struct ExecutorState {
     writer: Arc<Mutex<ControlWriter>>,
     hello: Option<ExecutorHello>,
+    accounts: Option<AccountPolicy>,
     remote_forwards: HashMap<u64, tokio::task::JoinHandle<()>>,
 }
 
@@ -287,11 +328,30 @@ pub async fn run_from_control_stdin() -> Result<()> {
     let mut state = ExecutorState {
         writer,
         hello: None,
+        accounts: None,
         remote_forwards: HashMap::new(),
     };
 
     while let Some((request, attached_fd)) = request_rx.recv().await {
         match request {
+            ExecutorRequest::Accounts(accounts) => state.accounts = Some(accounts),
+            ExecutorRequest::CheckKey {
+                request_id,
+                user,
+                key,
+            } => {
+                let result = state
+                    .accounts()
+                    .and_then(|policy| policy.check_key(&user, &key));
+                state.send_request_result(request_id, result.map(|_| ResponseDetail::Empty))?;
+            }
+            ExecutorRequest::OpenLogin { request_id, user } => match state.open_login(&user) {
+                Ok((detail, control)) => state.send_response(
+                    &ExecutorResponse::RequestOk { request_id, detail },
+                    Some(control),
+                )?,
+                Err(err) => state.send_request_result(request_id, Err(err))?,
+            },
             ExecutorRequest::Hello(hello) => {
                 state.hello = Some(hello);
                 state.send_response(&ExecutorResponse::HelloAck, None)?;
@@ -341,11 +401,14 @@ pub async fn run_from_control_stdin() -> Result<()> {
 #[cfg(unix)]
 struct ExecutorClientInner {
     writer: Mutex<ControlWriter>,
-    pending: Mutex<HashMap<u64, oneshot::Sender<ExecutorResponse>>>,
+    pending: Mutex<HashMap<u64, oneshot::Sender<TransportPacket<ExecutorResponse>>>>,
     remote_forwards: Mutex<HashMap<u64, RemoteForwardRegistration>>,
     next_request_id: AtomicU64,
     next_forward_token: AtomicU64,
     child: Mutex<Option<Child>>,
+    /// Ends the task that reads for an adopted executor, and with it the last
+    /// copy of the control socket.
+    _in_use: Option<oneshot::Sender<()>>,
 }
 
 #[cfg(unix)]
@@ -399,6 +462,7 @@ impl ExecutorClient {
                 home_dir,
                 shell,
                 exec_mode,
+                login_shell: false,
             }),
             None,
         )?;
@@ -418,6 +482,7 @@ impl ExecutorClient {
             next_request_id: AtomicU64::new(1),
             next_forward_token: AtomicU64::new(1),
             child: Mutex::new(Some(child)),
+            _in_use: None,
         });
 
         let thread_inner = Arc::clone(&inner);
@@ -438,51 +503,12 @@ impl ExecutorClient {
                     }
                 };
 
-                match packet.message {
-                    ExecutorResponse::RequestOk { request_id, .. }
-                    | ExecutorResponse::RequestErr { request_id, .. } => {
-                        if let Some(tx) = thread_inner.pending.lock().unwrap().remove(&request_id) {
-                            let _ = tx.send(packet.message);
-                        }
-                    }
-                    ExecutorResponse::RemoteForwardIncoming {
-                        token,
-                        originator_address,
-                        originator_port,
-                    } => {
-                        let Some(stream_fd) = packet.attached_fd else {
-                            warn!(
-                                "executor reported a forwarded connection for token {} without a socket fd",
-                                token
-                            );
-                            continue;
-                        };
-
-                        if event_tx
-                            .send(RemoteForwardEvent {
-                                token,
-                                originator_address,
-                                originator_port,
-                                stream_fd,
-                            })
-                            .is_err()
-                        {
-                            break;
-                        }
-                    }
-                    ExecutorResponse::HelloAck => {
-                        warn!("received unexpected executor hello acknowledgement");
-                    }
+                if !thread_inner.accept(packet, &event_tx) {
+                    break;
                 }
             }
 
-            let mut pending = thread_inner.pending.lock().unwrap();
-            for (_, tx) in pending.drain() {
-                let _ = tx.send(ExecutorResponse::RequestErr {
-                    request_id: 0,
-                    message: "executor control channel closed".to_string(),
-                });
-            }
+            thread_inner.fail_pending();
         });
         started_rx
             .recv()
@@ -497,6 +523,129 @@ impl ExecutorClient {
             }
         });
 
+        Ok(Self { inner })
+    }
+
+    /// Let this executor decide about logins, and run none itself.
+    pub fn manage_accounts(&self, policy: AccountPolicy) -> Result<()> {
+        self.inner
+            .writer
+            .lock()
+            .unwrap()
+            .send(&ExecutorRequest::Accounts(policy), None)
+    }
+
+    /// The reason of a refusal, for the log.
+    pub async fn check_key(&self, user: &str, key: Vec<u8>) -> Result<Option<String>> {
+        // Both come from a client that has not logged in. No real one is as long.
+        if user.len() > 256 || key.len() > 8192 {
+            return Ok(Some("user name or key too long".to_string()));
+        }
+        let request_id = self.inner.next_request_id();
+        let request = ExecutorRequest::CheckKey {
+            request_id,
+            user: user.to_string(),
+            key,
+        };
+        match self.inner.request(request, None).await? {
+            ExecutorResponse::RequestOk { .. } => Ok(None),
+            ExecutorResponse::RequestErr { message, .. } => Ok(Some(message)),
+            other => Err(anyhow!(
+                "unexpected executor response to key check: {other:?}"
+            )),
+        }
+    }
+
+    pub async fn open_login(&self, user: &str) -> Result<OpenedLogin> {
+        let request_id = self.inner.next_request_id();
+        let request = ExecutorRequest::OpenLogin {
+            request_id,
+            user: user.to_string(),
+        };
+        let packet = self.inner.request_packet(request, None).await?;
+        match (packet.message, packet.attached_fd) {
+            (
+                ExecutorResponse::RequestOk {
+                    detail: ResponseDetail::Login { home_dir, shell },
+                    ..
+                },
+                Some(control),
+            ) => Ok(OpenedLogin {
+                executor: Self::adopt(control).await?,
+                home_dir,
+                shell,
+            }),
+            (ExecutorResponse::RequestErr { message, .. }, _) => {
+                Err(anyhow!("no executor for the login: {message}"))
+            }
+            (other, _) => Err(anyhow!("unexpected executor response to login: {other:?}")),
+        }
+    }
+
+    /// Use an executor that another process started. The login sandbox allows no
+    /// new thread, so a task reads its messages. It holds no reference: the
+    /// executor ends when the last client is dropped and its socket closes.
+    async fn adopt(control: OwnedFd) -> Result<Self> {
+        let read_fd = rustix::io::fcntl_dupfd_cloexec(&control, 0)
+            .context("failed to duplicate the login's control socket")?;
+        // Its replacement is unsafe, for types that do not own the descriptor they
+        // name. `ControlReader` owns its one for as long as it exists.
+        #[allow(deprecated)]
+        let mut reader = tokio::io::unix::AsyncFd::with_interest(
+            ControlReader { fd: read_fd },
+            tokio::io::Interest::READABLE,
+        )
+        .context("failed to watch the login's control socket")?;
+        let hello = recv_when_ready(&mut reader).await?;
+        if !matches!(hello.message, ExecutorResponse::HelloAck) {
+            anyhow::bail!("the login's executor did not start");
+        }
+        let (event_tx, mut event_rx) = mpsc::unbounded_channel::<RemoteForwardEvent>();
+        let (in_use, mut unused) = oneshot::channel();
+        let inner = Arc::new(ExecutorClientInner {
+            writer: Mutex::new(ControlWriter { fd: control }),
+            pending: Mutex::new(HashMap::new()),
+            remote_forwards: Mutex::new(HashMap::new()),
+            next_request_id: AtomicU64::new(1),
+            next_forward_token: AtomicU64::new(1),
+            child: Mutex::new(None),
+            _in_use: Some(in_use),
+        });
+        let client = Arc::downgrade(&inner);
+        tokio::spawn(async move {
+            loop {
+                let packet = tokio::select! {
+                    packet = recv_when_ready(&mut reader) => packet,
+                    _ = &mut unused => break,
+                };
+                let Some(client) = client.upgrade() else {
+                    break;
+                };
+                match packet {
+                    Ok(packet) => {
+                        if !client.accept(packet, &event_tx) {
+                            break;
+                        }
+                    }
+                    Err(err) => {
+                        debug!("control channel of a login closed: {err:#}");
+                        client.fail_pending();
+                        break;
+                    }
+                }
+            }
+        });
+        let client = Arc::downgrade(&inner);
+        tokio::spawn(async move {
+            while let Some(event) = event_rx.recv().await {
+                let Some(client) = client.upgrade() else {
+                    break;
+                };
+                if let Err(err) = dispatch_remote_forward_event(&client, event).await {
+                    warn!("failed to handle executor remote-forward event: {err:#}");
+                }
+            }
+        });
         Ok(Self { inner })
     }
 
@@ -520,6 +669,7 @@ impl ExecutorClient {
                 next_request_id: AtomicU64::new(1),
                 next_forward_token: AtomicU64::new(1),
                 child: Mutex::new(None),
+                _in_use: None,
             }),
         })
     }
@@ -674,11 +824,71 @@ impl ExecutorClientInner {
         self.next_forward_token.fetch_add(1, Ordering::Relaxed)
     }
 
+    /// Pass on one message of the executor. False when nobody can take more.
+    fn accept(
+        &self,
+        packet: TransportPacket<ExecutorResponse>,
+        event_tx: &mpsc::UnboundedSender<RemoteForwardEvent>,
+    ) -> bool {
+        match packet.message {
+            ExecutorResponse::RequestOk { request_id, .. }
+            | ExecutorResponse::RequestErr { request_id, .. } => {
+                if let Some(tx) = self.pending.lock().unwrap().remove(&request_id) {
+                    let _ = tx.send(packet);
+                }
+            }
+            ExecutorResponse::RemoteForwardIncoming {
+                token,
+                originator_address,
+                originator_port,
+            } => {
+                let Some(stream_fd) = packet.attached_fd else {
+                    warn!(
+                        "executor reported a forwarded connection for token {token} without a socket fd"
+                    );
+                    return true;
+                };
+                return event_tx
+                    .send(RemoteForwardEvent {
+                        token,
+                        originator_address,
+                        originator_port,
+                        stream_fd,
+                    })
+                    .is_ok();
+            }
+            ExecutorResponse::HelloAck => {
+                warn!("received unexpected executor hello acknowledgement");
+            }
+        }
+        true
+    }
+
+    fn fail_pending(&self) {
+        for (_, tx) in self.pending.lock().unwrap().drain() {
+            let _ = tx.send(TransportPacket {
+                message: ExecutorResponse::RequestErr {
+                    request_id: 0,
+                    message: "executor control channel closed".to_string(),
+                },
+                attached_fd: None,
+            });
+        }
+    }
+
     async fn request(
         &self,
         request: ExecutorRequest,
         attached_fd: Option<OwnedFd>,
     ) -> Result<ExecutorResponse> {
+        Ok(self.request_packet(request, attached_fd).await?.message)
+    }
+
+    async fn request_packet(
+        &self,
+        request: ExecutorRequest,
+        attached_fd: Option<OwnedFd>,
+    ) -> Result<TransportPacket<ExecutorResponse>> {
         let request_id = request_id(&request)
             .ok_or_else(|| anyhow!("executor request does not carry a request id"))?;
         let (tx, rx) = oneshot::channel();
@@ -709,9 +919,81 @@ impl Drop for ExecutorClientInner {
 #[cfg(unix)]
 impl ExecutorState {
     fn hello(&self) -> Result<&ExecutorHello> {
+        if self.accounts.is_some() {
+            anyhow::bail!("this executor runs nothing itself");
+        }
         self.hello
             .as_ref()
             .ok_or_else(|| anyhow!("executor received a request before startup completed"))
+    }
+
+    fn accounts(&self) -> Result<&AccountPolicy> {
+        self.accounts
+            .as_ref()
+            .ok_or_else(|| anyhow!("this executor decides about no logins"))
+    }
+
+    /// Start an executor that becomes the user before it does anything else.
+    fn open_login(&self, user: &str) -> Result<(ResponseDetail, OwnedFd)> {
+        let account = self.accounts()?.account(user)?;
+        let exec_mode = self
+            .hello
+            .as_ref()
+            .ok_or_else(|| anyhow!("executor received a request before startup completed"))?
+            .exec_mode;
+        let (control, child_fd) = socketpair(
+            AddressFamily::Unix,
+            SockType::SeqPacket,
+            None,
+            SockFlag::empty(),
+        )
+        .context("failed to create the login's control socket")?;
+        set_cloexec(&control)?;
+        set_cloexec(&child_fd)?;
+        let search = if account.uid.is_root() {
+            "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+        } else {
+            "/usr/local/bin:/usr/bin:/bin:/usr/local/sbin:/usr/sbin:/sbin"
+        };
+        // The running program, even when an upgrade has replaced its file: a newer
+        // one may speak another control protocol.
+        let running = PathBuf::from("/proc/self/exe");
+        let program = if running.exists() || running.is_symlink() {
+            running
+        } else {
+            executor_program(None)?.into()
+        };
+        let mut child = Command::new(program)
+            .arg("--internal-executor")
+            .arg("--internal-user")
+            .arg(&account.name)
+            .env_clear()
+            .env("PATH", search)
+            .current_dir("/")
+            .stdin(Stdio::from(child_fd))
+            .spawn()
+            .context("failed to start the login's executor")?;
+        tokio::spawn(async move {
+            let _ = child.wait().await;
+        });
+        let home_dir = if account.home.is_dir() {
+            account.home.clone()
+        } else {
+            PathBuf::from("/")
+        };
+        let hello = ExecutorRequest::Hello(ExecutorHello {
+            home_dir,
+            shell: account.shell.clone(),
+            exec_mode,
+            login_shell: true,
+        });
+        let mut writer = ControlWriter { fd: control };
+        writer.send(&hello, None)?;
+        let detail = ResponseDetail::Login {
+            home_dir: account.home,
+            shell: account.shell,
+        };
+        Ok((detail, writer.fd))
     }
 
     fn send_response(
@@ -774,6 +1056,7 @@ impl ExecutorState {
         port: u16,
         attached_fd: Option<OwnedFd>,
     ) -> Result<()> {
+        self.hello()?;
         let Some(service_fd) = attached_fd else {
             anyhow::bail!("missing Unix service stream for direct-tcpip request");
         };
@@ -795,6 +1078,7 @@ impl ExecutorState {
         bind_address: String,
         bind_port: u16,
     ) -> Result<u16> {
+        self.hello()?;
         let listener = TcpListener::bind((bind_address.as_str(), bind_port))
             .await
             .with_context(|| format!("failed to bind remote forward {bind_address}:{bind_port}"))?;
@@ -854,8 +1138,44 @@ impl ExecutorState {
 // ─── Unix control channel recv/send ──────────────────────────────────────────
 
 #[cfg(unix)]
+impl AsRawFd for ControlReader {
+    fn as_raw_fd(&self) -> std::os::fd::RawFd {
+        self.fd.as_raw_fd()
+    }
+}
+
+/// Receive without blocking the thread. The socket stays a blocking one,
+/// because the writer shares its settings.
+#[cfg(unix)]
+async fn recv_when_ready<T>(
+    reader: &mut tokio::io::unix::AsyncFd<ControlReader>,
+) -> Result<TransportPacket<T>>
+where
+    T: for<'de> Deserialize<'de>,
+{
+    loop {
+        let mut ready = reader.readable_mut().await?;
+        match ready.get_inner_mut().recv_with(RecvFlags::DONTWAIT) {
+            Err(err)
+                if err.downcast_ref::<rustix::io::Errno>() == Some(&rustix::io::Errno::AGAIN) =>
+            {
+                ready.clear_ready();
+            }
+            result => return result,
+        }
+    }
+}
+
+#[cfg(unix)]
 impl ControlReader {
     fn recv<T>(&mut self) -> Result<TransportPacket<T>>
+    where
+        T: for<'de> Deserialize<'de>,
+    {
+        self.recv_with(RecvFlags::empty())
+    }
+
+    fn recv_with<T>(&mut self, flags: RecvFlags) -> Result<TransportPacket<T>>
     where
         T: for<'de> Deserialize<'de>,
     {
@@ -864,9 +1184,9 @@ impl ControlReader {
         let mut ancillary = RecvAncillaryBuffer::new(&mut cmsg_space);
         let mut iov = [IoSliceMut::new(&mut buffer)];
         #[cfg(any(target_os = "linux", target_os = "android"))]
-        let recv_flags = RecvFlags::CMSG_CLOEXEC;
+        let recv_flags = flags | RecvFlags::CMSG_CLOEXEC;
         #[cfg(not(any(target_os = "linux", target_os = "android")))]
-        let recv_flags = RecvFlags::empty();
+        let recv_flags = flags;
         let message = recvmsg(&self.fd, &mut iov, &mut ancillary, recv_flags)
             .context("failed to receive executor control message")?;
 
@@ -915,6 +1235,13 @@ impl ControlReader {
 impl ControlWriter {
     fn send<T: Serialize>(&mut self, message: &T, attached_fd: Option<OwnedFd>) -> Result<()> {
         let payload = encode_message(message, "failed to encode executor control message")?;
+        // The other side would get a part of it, and end.
+        if payload.len() > MAX_CONTROL_MESSAGE_SIZE {
+            anyhow::bail!(
+                "executor control message of {} bytes is too long",
+                payload.len()
+            );
+        }
         let iov = [IoSlice::new(&payload)];
 
         if let Some(fd) = attached_fd {
@@ -1003,6 +1330,7 @@ impl ExecutorClient {
                     shell,
                     home_dir,
                     exec_mode,
+                    login_shell: false,
                 },
                 next_forward_token: AtomicU64::new(1),
                 remote_forward_regs: Mutex::new(HashMap::new()),
@@ -1019,6 +1347,7 @@ impl ExecutorClient {
                     home_dir: std::env::temp_dir(),
                     shell: PathBuf::from("cmd.exe"),
                     exec_mode: ExecMode::Cmd,
+                    login_shell: false,
                 },
                 next_forward_token: AtomicU64::new(1),
                 remote_forward_regs: Mutex::new(HashMap::new()),
@@ -1203,6 +1532,8 @@ where
         if let Some(command) = command {
             builder.arg(hello.exec_mode.command_flag());
             builder.arg(command);
+        } else if hello.starts_login_shell() {
+            builder.arg("-l");
         }
 
         let child = pair
@@ -1387,6 +1718,8 @@ where
     if let Some(command) = request.command {
         process.arg(hello.exec_mode.command_flag());
         process.arg(command);
+    } else if hello.starts_login_shell() {
+        process.arg("-l");
     }
 
     let mut child = process.spawn().context("failed to spawn child process")?;
@@ -1921,8 +2254,10 @@ fn executor_program(program_override: Option<OsString>) -> Result<OsString> {
 #[cfg(unix)]
 fn request_id(request: &ExecutorRequest) -> Option<u64> {
     match request {
-        ExecutorRequest::Hello(_) => None,
-        ExecutorRequest::StartProcess { request_id, .. }
+        ExecutorRequest::Hello(_) | ExecutorRequest::Accounts(_) => None,
+        ExecutorRequest::CheckKey { request_id, .. }
+        | ExecutorRequest::OpenLogin { request_id, .. }
+        | ExecutorRequest::StartProcess { request_id, .. }
         | ExecutorRequest::StartSftp { request_id }
         | ExecutorRequest::ConnectTcp { request_id, .. }
         | ExecutorRequest::StartRemoteForward { request_id, .. }
@@ -1983,6 +2318,7 @@ mod tests {
                 home_dir: PathBuf::from("/tmp"),
                 shell: PathBuf::from("/bin/sh"),
                 exec_mode: ExecMode::ShellCommand,
+                login_shell: false,
             },
             ProcessRequest {
                 pty,
@@ -2126,6 +2462,7 @@ mod tests {
                 home_dir: PathBuf::from("/tmp"),
                 shell: PathBuf::from("/bin/bash"),
                 exec_mode: ExecMode::ShellLogin,
+                login_shell: false,
             }),
             "failed to encode executor control message",
         )
@@ -2178,6 +2515,7 @@ mod tests {
                 home_dir: PathBuf::from("/tmp"),
                 shell: PathBuf::from("/bin/bash"),
                 exec_mode: ExecMode::ShellLogin,
+                login_shell: false,
             }),
             "failed to encode executor control message",
         )
@@ -2240,6 +2578,7 @@ mod windows_tests {
             home_dir: dirs::home_dir().unwrap(),
             shell: windows_whoami_path(),
             exec_mode: ExecMode::ShellCommand,
+            login_shell: false,
         };
         let request = ProcessRequest {
             pty: Some(SerializablePtyRequest {
@@ -2308,12 +2647,65 @@ mod windows_tests {
     }
 
     #[tokio::test]
+    async fn long_names_and_keys_do_not_reach_the_executor() {
+        // This client has no executor, so a request that is sent fails.
+        let client = ExecutorClient::inert_for_tests().unwrap();
+        for (user, key) in [("a".repeat(100_000), 32), ("admin".to_string(), 100_000)] {
+            let refused = client.check_key(&user, vec![0; key]).await.unwrap();
+            assert!(refused.unwrap().contains("too long"));
+        }
+        assert!(client.check_key("admin", vec![0; 32]).await.is_err());
+
+        let (sender, _receiver) = socketpair(
+            AddressFamily::Unix,
+            SockType::SeqPacket,
+            None,
+            SockFlag::empty(),
+        )
+        .unwrap();
+        let mut writer = ControlWriter { fd: sender };
+        let long = "a".repeat(MAX_CONTROL_MESSAGE_SIZE);
+        let refused = writer.send(&long, None).unwrap_err();
+        assert!(refused.to_string().contains("too long"));
+    }
+
+    #[tokio::test]
+    async fn an_adopted_executor_ends_with_its_last_client() {
+        let (control, executor) = socketpair(
+            AddressFamily::Unix,
+            SockType::SeqPacket,
+            None,
+            SockFlag::empty(),
+        )
+        .unwrap();
+        let mut writer = ControlWriter {
+            fd: executor.try_clone().unwrap(),
+        };
+        writer.send(&ExecutorResponse::HelloAck, None).unwrap();
+        let client = ExecutorClient::adopt(control).await.unwrap();
+        let second = client.clone();
+        drop(client);
+        let read = |flags| {
+            rustix::net::recv(&executor, &mut [0_u8; 8][..], flags).map(|(_, length)| length)
+        };
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(
+            read(RecvFlags::DONTWAIT).unwrap_err(),
+            rustix::io::Errno::AGAIN
+        );
+        drop(second);
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(read(RecvFlags::DONTWAIT), Ok(0));
+    }
+
+    #[tokio::test]
     async fn powershell_exec_mode_runs_exec_requests() {
         let (mut client_stream, service_stream) = tokio::io::duplex(MAX_SESSION_MESSAGE_SIZE);
         let hello = ExecutorHello {
             home_dir: dirs::home_dir().unwrap(),
             shell: windows_powershell_path(),
             exec_mode: ExecMode::PowerShell,
+            login_shell: false,
         };
         let request = ProcessRequest {
             pty: None,

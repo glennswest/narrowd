@@ -50,16 +50,17 @@ where
     let state = Arc::new(AppState::bootstrap(config, None)?);
 
     info!(
-        "starting narrowd on {}:{} with host key {}",
+        "starting narrowd on {}:{} with {} host key(s)",
         state.config.listen_address,
         state.config.port,
-        state.config.host_key.display()
+        state.host_keys.len()
     );
 
     let listener =
         TcpListener::bind((state.config.listen_address.as_str(), state.config.port)).await?;
     sandbox::enable_no_new_privs()?;
-    sandbox::apply_preauth_sandbox(&state.config.authorized_keys_file)?;
+    let keys_file = (!state.manages_accounts()).then_some(&*state.config.authorized_keys_file);
+    sandbox::apply_preauth_sandbox(keys_file)?;
     run_with_listener_until_shutdown(state, listener, shutdown).await
 }
 
@@ -131,12 +132,20 @@ where
     })
 }
 
+/// What an authenticated client's sessions run as.
+struct Login {
+    username: String,
+    home_dir: PathBuf,
+    shell: PathBuf,
+    executor: ExecutorClient,
+}
+
 struct AppState {
     config: AppConfig,
-    host_key: PrivateKey,
-    daemon_username: String,
-    home_dir: PathBuf,
+    host_keys: Vec<PrivateKey>,
     executor: ExecutorClient,
+    /// The login of the daemon's own user, if that is the only one.
+    own_login: Option<Arc<Login>>,
     authorized_keys: AuthorizedKeysStore,
     admission: AdmissionController,
     log_limiter: LogLimiter,
@@ -146,9 +155,20 @@ struct AppState {
 impl AppState {
     fn bootstrap(config: AppConfig, executor_program: Option<OsString>) -> Result<Self> {
         let home_dir = dirs::home_dir().context("unable to determine home directory")?;
-        let host_key = load_or_generate_host_key(&config.host_key)?;
+        let host_keys = load_host_keys(&config.host_keys)?;
         let daemon_username = daemon_username()?;
-        let authorized_keys = if config.authorized_keys_file.exists() {
+        #[cfg(unix)]
+        let accounts = config.accounts.clone();
+        #[cfg(not(unix))]
+        let accounts: Option<()> = None;
+        let authorized_keys = if accounts.is_some() {
+            AuthorizedKeysStore::empty_missing(
+                config.authorized_keys_file.clone(),
+                config.authorized_keys_max_size,
+                config.authorized_keys_max_entries,
+                config.authorized_keys_reload_interval,
+            )
+        } else if config.authorized_keys_file.exists() {
             AuthorizedKeysStore::load(
                 config.authorized_keys_file.clone(),
                 config.authorized_keys_max_size,
@@ -167,13 +187,6 @@ impl AppState {
                 config.authorized_keys_reload_interval,
             )
         };
-
-        if host_key.algorithm() != ssh_key::Algorithm::Ed25519 {
-            anyhow::bail!(
-                "host key {} must be an Ed25519 key for the public exposure profile",
-                config.host_key.display()
-            );
-        }
 
         let authorized_keys_status = authorized_keys.status();
         if matches!(
@@ -206,18 +219,33 @@ impl AppState {
             home_dir.clone(),
             executor_program,
         )?;
+        #[cfg(unix)]
+        if let Some(accounts) = &accounts {
+            executor.manage_accounts(accounts.clone())?;
+        }
+        let own_login = accounts.is_none().then(|| {
+            Arc::new(Login {
+                username: daemon_username,
+                home_dir,
+                shell: config.shell.clone(),
+                executor: executor.clone(),
+            })
+        });
 
         Ok(Self {
             admission: AdmissionController::new(AdmissionConfig::from_app_config(&config)),
             log_limiter: LogLimiter::new(Duration::from_secs(30), 4096),
             metrics: ServerMetrics::new(4096),
             config,
-            host_key,
-            daemon_username,
-            home_dir,
+            host_keys,
             executor,
+            own_login,
             authorized_keys,
         })
+    }
+
+    fn manages_accounts(&self) -> bool {
+        self.own_login.is_none()
     }
 
     fn is_authorized(&self, offered_key: &ssh_key::PublicKey) -> Result<bool> {
@@ -699,6 +727,9 @@ struct PtyRequest {
 
 struct ClientHandler {
     state: Arc<AppState>,
+    login: Option<Arc<Login>>,
+    /// The user whose signature was verified last.
+    accepted_user: Option<String>,
     peer: Option<SocketAddr>,
     preauth: PreauthContext,
     pending_channels: HashMap<ChannelId, PendingChannel>,
@@ -708,6 +739,8 @@ struct ClientHandler {
 impl ClientHandler {
     fn new(state: Arc<AppState>, peer: Option<SocketAddr>, preauth: PreauthContext) -> Self {
         Self {
+            login: state.own_login.clone(),
+            accepted_user: None,
             state,
             peer,
             preauth,
@@ -716,8 +749,16 @@ impl ClientHandler {
         }
     }
 
-    fn authorize_key(&mut self, user: &str, public_key: &ssh_key::PublicKey) -> Result<Auth> {
-        if !login_user_matches_daemon(user, &self.state.daemon_username) {
+    fn login(&self) -> Result<Arc<Login>> {
+        self.login
+            .clone()
+            .ok_or_else(|| anyhow!("a request before the login"))
+    }
+
+    async fn authorize_key(&mut self, user: &str, public_key: &ssh_key::PublicKey) -> Result<Auth> {
+        if let Some(own) = &self.state.own_login
+            && !login_user_matches_daemon(user, &own.username)
+        {
             self.record_auth_failure(
                 "auth-reject-username",
                 "requested login user is not permitted",
@@ -734,6 +775,26 @@ impl ClientHandler {
                 ),
             );
             return Ok(Auth::reject());
+        }
+
+        #[cfg(unix)]
+        if self.state.manages_accounts() {
+            let key = public_key.to_bytes().context("unusable public key")?;
+            if let Some(reason) = self.state.executor.check_key(user, key).await? {
+                self.record_auth_failure(
+                    "auth-reject-account",
+                    &format!(
+                        "user {}: {reason}",
+                        user.chars().take(64).collect::<String>().escape_debug()
+                    ),
+                );
+                return Ok(Auth::reject());
+            }
+            info!(
+                "event=auth_accepted peer={} user={user} authentication=public_key",
+                peer_label(self.peer)
+            );
+            return Ok(Auth::Accept);
         }
 
         if self.state.is_authorized(public_key)? {
@@ -804,7 +865,9 @@ fn auth_rejection_log_message(
 
 impl Drop for ClientHandler {
     fn drop(&mut self) {
-        let executor = self.state.executor.clone();
+        let Some(executor) = self.login.as_ref().map(|login| login.executor.clone()) else {
+            return;
+        };
         for (_, remote_forward) in self.remote_forwards.drain() {
             let executor = executor.clone();
             tokio::spawn(async move {
@@ -824,7 +887,7 @@ impl server::Handler for ClientHandler {
         user: &str,
         public_key: &ssh_key::PublicKey,
     ) -> Result<Auth, Self::Error> {
-        self.authorize_key(user, public_key)
+        self.authorize_key(user, public_key).await
     }
 
     async fn auth_publickey(
@@ -832,7 +895,9 @@ impl server::Handler for ClientHandler {
         user: &str,
         public_key: &ssh_key::PublicKey,
     ) -> Result<Auth, Self::Error> {
-        self.authorize_key(user, public_key)
+        let auth = self.authorize_key(user, public_key).await?;
+        self.accepted_user = matches!(auth, Auth::Accept).then(|| user.to_string());
+        Ok(auth)
     }
 
     async fn auth_password(&mut self, _user: &str, _password: &str) -> Result<Auth, Self::Error> {
@@ -844,6 +909,20 @@ impl server::Handler for ClientHandler {
     }
 
     async fn auth_succeeded(&mut self, _session: &mut Session) -> Result<(), Self::Error> {
+        #[cfg(unix)]
+        if self.login.is_none() {
+            let username = self
+                .accepted_user
+                .take()
+                .context("a login without a verified user")?;
+            let opened = self.state.executor.open_login(&username).await?;
+            self.login = Some(Arc::new(Login {
+                username,
+                home_dir: opened.home_dir,
+                shell: opened.shell,
+                executor: opened.executor,
+            }));
+        }
         self.preauth.mark_authenticated();
         info!("event=auth_success peer={}", peer_label(self.peer));
         Ok(())
@@ -899,7 +978,7 @@ impl server::Handler for ClientHandler {
         };
 
         match self
-            .state
+            .login()?
             .executor
             .connect_tcp(host_to_connect.to_string(), port)
             .await
@@ -991,7 +1070,7 @@ impl server::Handler for ClientHandler {
         session: &mut Session,
     ) -> Result<(), Self::Error> {
         let pending = self.take_channel(channel)?;
-        match launch_shell(Arc::clone(&self.state), pending).await {
+        match launch_shell(self.login()?, pending).await {
             Ok(()) => {
                 session.channel_success(channel)?;
             }
@@ -1016,7 +1095,7 @@ impl server::Handler for ClientHandler {
 
         let pending = self.take_channel(channel)?;
         let command = String::from_utf8_lossy(data).to_string();
-        match launch_exec(Arc::clone(&self.state), pending, command).await {
+        match launch_exec(self.login()?, pending, command).await {
             Ok(()) => {
                 session.channel_success(channel)?;
             }
@@ -1040,7 +1119,7 @@ impl server::Handler for ClientHandler {
         }
 
         let pending = self.take_channel(channel)?;
-        match launch_sftp(Arc::clone(&self.state), pending).await {
+        match launch_sftp(self.login()?, pending).await {
             Ok(()) => {
                 session.channel_success(channel)?;
             }
@@ -1102,7 +1181,7 @@ impl server::Handler for ClientHandler {
         }
 
         match self
-            .state
+            .login()?
             .executor
             .start_remote_forward(
                 session.handle(),
@@ -1151,7 +1230,7 @@ impl server::Handler for ClientHandler {
         };
 
         if let Some(remote_forward) = self.remote_forwards.remove(&key) {
-            self.state
+            self.login()?
                 .executor
                 .cancel_remote_forward(remote_forward.token)
                 .await?;
@@ -1163,16 +1242,16 @@ impl server::Handler for ClientHandler {
     }
 }
 
-async fn launch_shell(state: Arc<AppState>, pending: PendingChannel) -> Result<()> {
-    launch_process(state, pending, None).await
+async fn launch_shell(login: Arc<Login>, pending: PendingChannel) -> Result<()> {
+    launch_process(login, pending, None).await
 }
 
-async fn launch_exec(state: Arc<AppState>, pending: PendingChannel, command: String) -> Result<()> {
-    launch_process(state, pending, Some(command)).await
+async fn launch_exec(login: Arc<Login>, pending: PendingChannel, command: String) -> Result<()> {
+    launch_process(login, pending, Some(command)).await
 }
 
-async fn launch_sftp(state: Arc<AppState>, pending: PendingChannel) -> Result<()> {
-    let stream = state.executor.start_sftp().await?;
+async fn launch_sftp(login: Arc<Login>, pending: PendingChannel) -> Result<()> {
+    let stream = login.executor.start_sftp().await?;
     tokio::spawn(async move {
         if let Err(err) = bridge_sftp_channel(pending.channel, stream).await {
             debug!("sftp proxy ended: {err:#}");
@@ -1182,20 +1261,20 @@ async fn launch_sftp(state: Arc<AppState>, pending: PendingChannel) -> Result<()
 }
 
 async fn launch_process(
-    state: Arc<AppState>,
+    login: Arc<Login>,
     pending: PendingChannel,
     command: Option<String>,
 ) -> Result<()> {
     let request = ProcessRequest {
         pty: pending.pty.as_ref().map(to_executor_pty_request),
         env: build_child_env(
-            &state,
+            &login,
             &pending.env,
             pending.pty.as_ref().map(|pty| pty.term.as_str()),
         ),
         command,
     };
-    let stream = state.executor.start_process(request).await?;
+    let stream = login.executor.start_process(request).await?;
     tokio::spawn(async move {
         if let Err(err) = bridge_process_channel(pending.channel, stream).await {
             debug!("process channel bridge ended: {err:#}");
@@ -1367,6 +1446,45 @@ where
         .map_err(Into::into)
 }
 
+/// The usable ones of the host keys, or a new one at the first path. RSA keys are
+/// left out: the `rsa` crate's private-key operations can leak through their
+/// timing (RUSTSEC-2023-0071), and every client can use another key.
+fn load_host_keys(paths: &[PathBuf]) -> Result<Vec<PrivateKey>> {
+    let first = paths.first().context("no HostKey is configured")?;
+    let mut keys: Vec<PrivateKey> = Vec::new();
+    let mut first_error = None;
+    for path in paths.iter().filter(|path| path.exists()) {
+        match load_or_generate_host_key(path) {
+            Ok(key) if matches!(key.algorithm(), Algorithm::Rsa { .. }) => {
+                info!("host key {} is not used: RSA", path.display());
+            }
+            // One key for each algorithm can be offered.
+            Ok(key) if keys.iter().any(|own| own.algorithm() == key.algorithm()) => {
+                warn!(
+                    "host key {} is not used: a second one of its kind",
+                    path.display()
+                );
+            }
+            Ok(key) => keys.push(key),
+            Err(err) => {
+                warn!("host key {} is not used: {err:#}", path.display());
+                first_error.get_or_insert(err);
+            }
+        }
+    }
+    if keys.is_empty() {
+        // Never in place of a key that is there and cannot be used.
+        if let Some(err) = first_error {
+            return Err(err);
+        }
+        if first.exists() {
+            anyhow::bail!("host key {} is an RSA key", first.display());
+        }
+        keys.push(load_or_generate_host_key(first)?);
+    }
+    Ok(keys)
+}
+
 fn load_or_generate_host_key(path: &PathBuf) -> Result<PrivateKey> {
     if path.exists() {
         let key = PrivateKey::read_openssh_file(path)
@@ -1376,10 +1494,14 @@ fn load_or_generate_host_key(path: &PathBuf) -> Result<PrivateKey> {
     }
 
     if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)
-            .with_context(|| format!("failed to create {}", parent.display()))?;
-        ensure_private_host_key_directory(parent)
-            .with_context(|| format!("failed to secure {}", parent.display()))?;
+        if parent.exists() {
+            verify_host_key_directory(parent)?;
+        } else {
+            std::fs::create_dir_all(parent)
+                .with_context(|| format!("failed to create {}", parent.display()))?;
+            ensure_private_host_key_directory(parent)
+                .with_context(|| format!("failed to secure {}", parent.display()))?;
+        }
     }
 
     let mut rng = UnwrapErr(getrandom::SysRng);
@@ -1388,6 +1510,10 @@ fn load_or_generate_host_key(path: &PathBuf) -> Result<PrivateKey> {
     key.write_openssh_file(path, ssh_key::LineEnding::LF)
         .with_context(|| format!("failed to write host key {}", path.display()))?;
     verify_private_host_key_file_permissions(path)?;
+    let public = path.with_added_extension("pub");
+    key.public_key()
+        .write_openssh_file(&public)
+        .with_context(|| format!("failed to write {}", public.display()))?;
     info!("generated new host key at {}", path.display());
     Ok(key)
 }
@@ -1418,6 +1544,31 @@ fn verify_private_host_key_file_permissions(_path: &std::path::Path) -> Result<(
     Ok(())
 }
 
+/// Others may read a directory such as /etc/ssh, so its mode stays. Whoever can
+/// write it can replace the key.
+#[cfg(unix)]
+fn verify_host_key_directory(path: &std::path::Path) -> Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+
+    let mode = std::fs::metadata(path)
+        .with_context(|| format!("failed to stat {}", path.display()))?
+        .permissions()
+        .mode()
+        & 0o777;
+    if mode & 0o022 != 0 {
+        anyhow::bail!(
+            "no host key is made in {}, which others can write (mode {mode:03o})",
+            path.display()
+        );
+    }
+    Ok(())
+}
+
+#[cfg(not(unix))]
+fn verify_host_key_directory(_path: &std::path::Path) -> Result<()> {
+    Ok(())
+}
+
 #[cfg(unix)]
 fn ensure_private_host_key_directory(path: &std::path::Path) -> Result<()> {
     use std::os::unix::fs::PermissionsExt;
@@ -1438,7 +1589,7 @@ fn build_ssh_config(state: &AppState) -> server::Config {
         // Every client asks with "none" first to learn the methods. The answer
         // is the same for every name, so a delay protects nothing.
         auth_rejection_time_initial: Some(Duration::ZERO),
-        keys: vec![state.host_key.clone()],
+        keys: state.host_keys.clone(),
         preferred: public_exposure_preferred(),
         max_auth_attempts: state.config.max_auth_attempts,
         inactivity_timeout: Some(state.config.inactivity_timeout),
@@ -1454,7 +1605,7 @@ fn build_ssh_config(state: &AppState) -> server::Config {
 }
 
 fn build_child_env(
-    state: &AppState,
+    login: &Login,
     requested_env: &BTreeMap<String, String>,
     term: Option<&str>,
 ) -> BTreeMap<String, String> {
@@ -1467,13 +1618,13 @@ fn build_child_env(
     }
 
     env.entry("HOME".to_string())
-        .or_insert_with(|| state.home_dir.to_string_lossy().into_owned());
+        .or_insert_with(|| login.home_dir.to_string_lossy().into_owned());
     env.entry("USER".to_string())
-        .or_insert_with(|| state.daemon_username.clone());
+        .or_insert_with(|| login.username.clone());
     env.entry("LOGNAME".to_string())
-        .or_insert_with(|| state.daemon_username.clone());
+        .or_insert_with(|| login.username.clone());
     env.entry("SHELL".to_string())
-        .or_insert_with(|| state.config.shell.to_string_lossy().into_owned());
+        .or_insert_with(|| login.shell.to_string_lossy().into_owned());
 
     if let Some(term) = term {
         env.entry("TERM".to_string())
@@ -1553,7 +1704,7 @@ fn public_exposure_preferred() -> russh::Preferred {
         ]),
         // Sent to clients as server-sig-algs, so it lists every user key
         // algorithm accepted below. A client signs with an RSA key only when
-        // this names a SHA-2 variant. The host key is still Ed25519 alone.
+        // this names a SHA-2 variant. No RSA host key is loaded.
         key: Cow::Owned(user_signature_algorithms()),
         // Certificate host keys are client-only and must remain disabled for
         // this server's explicit public-exposure algorithm policy.
@@ -1729,17 +1880,56 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn tightens_host_key_parent_directory_permissions() {
+    fn makes_host_keys_only_in_directories_of_their_own() {
         let tempdir = TempDir::new().unwrap();
-        let parent = tempdir.path().join("config");
-        std::fs::create_dir_all(&parent).unwrap();
-        std::fs::set_permissions(&parent, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let mode =
+            |path: &std::path::Path| std::fs::metadata(path).unwrap().permissions().mode() & 0o777;
 
-        let host_key_path = parent.join("ssh_host_ed25519_key");
-        load_or_generate_host_key(&host_key_path).unwrap();
+        let made = tempdir.path().join("made");
+        load_or_generate_host_key(&made.join("ssh_host_ed25519_key")).unwrap();
+        assert_eq!(mode(&made), 0o700);
 
-        let mode = std::fs::metadata(&parent).unwrap().permissions().mode() & 0o777;
-        assert_eq!(mode, 0o700);
+        for (name, existing, usable) in [("read", 0o755, true), ("written", 0o777, false)] {
+            let directory = tempdir.path().join(name);
+            std::fs::create_dir(&directory).unwrap();
+            std::fs::set_permissions(&directory, std::fs::Permissions::from_mode(existing))
+                .unwrap();
+            let key = directory.join("ssh_host_ed25519_key");
+            assert_eq!(load_or_generate_host_key(&key).is_ok(), usable, "{name}");
+            assert_eq!(key.exists(), usable, "{name}");
+            assert_eq!(mode(&directory), existing, "{name}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn loads_every_usable_host_key_and_never_replaces_one() {
+        let tempdir = TempDir::new().unwrap();
+        let path = |name: &str| tempdir.path().join(name);
+        let write = |name: &str, algorithm: Algorithm| {
+            PrivateKey::random(&mut UnwrapErr(getrandom::SysRng), algorithm)
+                .unwrap()
+                .write_openssh_file(&path(name), ssh_key::LineEnding::LF)
+                .unwrap();
+        };
+        let curve = ssh_key::EcdsaCurve::NistP256;
+        let paths = [path("ed25519"), path("ecdsa")];
+
+        write("ecdsa", Algorithm::Ecdsa { curve });
+        let keys = load_host_keys(&paths).unwrap();
+        assert_eq!(keys.len(), 1);
+        assert_eq!(keys[0].algorithm(), Algorithm::Ecdsa { curve });
+        assert!(!path("ed25519").exists());
+
+        write("ed25519", Algorithm::Ed25519);
+        assert_eq!(load_host_keys(&paths).unwrap().len(), 2);
+
+        std::fs::set_permissions(path("ed25519"), std::fs::Permissions::from_mode(0o644)).unwrap();
+        assert_eq!(load_host_keys(&paths).unwrap().len(), 1);
+        std::fs::remove_file(path("ecdsa")).unwrap();
+        let before = std::fs::read(path("ed25519")).unwrap();
+        assert!(load_host_keys(&paths).is_err());
+        assert_eq!(std::fs::read(path("ed25519")).unwrap(), before);
     }
 
     #[cfg(unix)]
@@ -1779,10 +1969,9 @@ mod tests {
         let state = AppState {
             admission: AdmissionController::new(AdmissionConfig::from_app_config(&config)),
             config,
-            host_key,
-            daemon_username: "uli".to_string(),
-            home_dir: PathBuf::from("/tmp"),
+            host_keys: vec![host_key],
             executor: ExecutorClient::inert_for_tests().unwrap(),
+            own_login: None,
             authorized_keys: AuthorizedKeysStore::empty_missing(
                 PathBuf::from("/tmp/authorized_keys"),
                 authorized_keys_max_size,
