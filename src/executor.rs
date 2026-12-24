@@ -215,7 +215,7 @@ impl ForwardListener {
 fn bind_ipv6_only(address: std::net::Ipv6Addr, port: u16) -> std::io::Result<TcpListener> {
     let socket = tokio::net::TcpSocket::new_v6()?;
     #[cfg(unix)]
-    nix::sys::socket::setsockopt(&socket, nix::sys::socket::sockopt::Ipv6V6Only, &true)?;
+    rustix::net::sockopt::set_ipv6_v6only(&socket, true)?;
     socket.set_reuseaddr(true)?;
     socket.bind((address, port).into())?;
     socket.listen(128)
