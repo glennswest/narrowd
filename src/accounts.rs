@@ -90,7 +90,7 @@ impl LoginProof {
         let mut message = Vec::new();
         self.session_id.as_slice().encode(&mut message)?;
         message.extend_from_slice(&self.request);
-        if key.verify(&message, &decoded).is_err() {
+        if Verifier::verify(&key, &message, &decoded).is_err() {
             bail!("wrong signature");
         }
         Ok(key)
@@ -475,7 +475,11 @@ mod tests {
         policy.shell = Some("/bin/sh".into());
         let mut used = UsedSessions::default();
         let mut login = |key: &russh::keys::PrivateKey, session: u8| {
-            policy.check_login(&user.name, &proof(key, &[session; 32], &user.name), &mut used)
+            policy.check_login(
+                &user.name,
+                &proof(key, &[session; 32], &user.name),
+                &mut used,
+            )
         };
         assert_eq!(login(&key, 1).unwrap().uid, user.uid);
         let again = login(&key, 1).unwrap_err();

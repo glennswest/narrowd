@@ -283,7 +283,9 @@ impl<R: BufRead, W: Write> Copy<R, W> {
             bail!("directories are too deep");
         }
         // The user has to be able to fill it.
-        let made = DirBuilder::new().mode(entry.mode & 0o777 | 0o700).create(path);
+        let made = DirBuilder::new()
+            .mode(entry.mode & 0o777 | 0o700)
+            .create(path);
         let created = made.is_ok();
         match made {
             Err(err) if !(err.kind() == ErrorKind::AlreadyExists && path.is_dir()) => {
@@ -298,7 +300,10 @@ impl<R: BufRead, W: Write> Copy<R, W> {
                 File::open(path)?.set_times(times)?;
             }
             if created || self.options.preserve {
-                fs::set_permissions(path, fs::Permissions::from_mode(self.final_mode(entry.mode)))?;
+                fs::set_permissions(
+                    path,
+                    fs::Permissions::from_mode(self.final_mode(entry.mode)),
+                )?;
             }
             io::Result::Ok(())
         })();
@@ -313,12 +318,7 @@ impl<R: BufRead, W: Write> Copy<R, W> {
         }
     }
 
-    fn receive_file(
-        &mut self,
-        path: &Path,
-        entry: &Entry,
-        times: Option<FileTimes>,
-    ) -> Result<()> {
+    fn receive_file(&mut self, path: &Path, entry: &Entry, times: Option<FileTimes>) -> Result<()> {
         let existed = path.exists();
         let opened = OpenOptions::new()
             .write(true)
@@ -471,7 +471,9 @@ impl<R: BufRead, W: Write> Copy<R, W> {
         let mut left = size;
         let mut buffer = vec![0; 64 * 1024];
         while left > 0 {
-            let want = buffer.len().min(usize::try_from(left).unwrap_or(usize::MAX));
+            let want = buffer
+                .len()
+                .min(usize::try_from(left).unwrap_or(usize::MAX));
             let count = if problem.is_some() {
                 want
             } else {
@@ -576,8 +578,13 @@ mod tests {
         assert!(!result.unwrap());
         assert_eq!(fs::read(&one).unwrap(), b"hi");
         assert_eq!(mode(&one), 0o644);
-        receive("-pt", &one, b"T5 0 6 0\nC0666 2 other\nhi\0").1.unwrap();
-        assert_eq!((mode(&one), fs::metadata(&one).unwrap().mtime()), (0o666, 5));
+        receive("-pt", &one, b"T5 0 6 0\nC0666 2 other\nhi\0")
+            .1
+            .unwrap();
+        assert_eq!(
+            (mode(&one), fs::metadata(&one).unwrap().mtime()),
+            (0o666, 5)
+        );
     }
 
     #[test]
@@ -612,8 +619,15 @@ mod tests {
             "Z\n",
             "C0644 1 no line end",
         ] {
-            let flags = if input.contains("dir\nC") { "-rt" } else { "-t" };
-            assert!(receive(flags, root.path(), input.as_bytes()).1.is_err(), "{input:?}");
+            let flags = if input.contains("dir\nC") {
+                "-rt"
+            } else {
+                "-t"
+            };
+            assert!(
+                receive(flags, root.path(), input.as_bytes()).1.is_err(),
+                "{input:?}"
+            );
         }
         let long = [b"C0644 1 ".as_slice(), &[b'a'; 10_000], b"\n"].concat();
         assert!(receive("-t", root.path(), &long).1.is_err());

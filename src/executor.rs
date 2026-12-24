@@ -52,9 +52,9 @@ use tokio::process::{ChildStdin, Command};
 use tokio::sync::{mpsc, oneshot};
 
 #[cfg(unix)]
-pub use crate::accounts::{AccountPolicy, DEFAULT_KEYS_FILES, LoginProof, become_user};
-#[cfg(unix)]
 use crate::accounts::UsedSessions;
+#[cfg(unix)]
+pub use crate::accounts::{AccountPolicy, DEFAULT_KEYS_FILES, LoginProof, become_user};
 use crate::config::ExecMode;
 use crate::sftp::LocalSftp;
 
@@ -957,11 +957,7 @@ impl ExecutorState {
     }
 
     /// Start an executor that becomes the user before it does anything else.
-    fn open_login(
-        &mut self,
-        user: &str,
-        proof: &LoginProof,
-    ) -> Result<(ResponseDetail, OwnedFd)> {
+    fn open_login(&mut self, user: &str, proof: &LoginProof) -> Result<(ResponseDetail, OwnedFd)> {
         let mut used = std::mem::take(&mut self.used_sessions);
         let checked = self
             .accounts()
