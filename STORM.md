@@ -65,6 +65,18 @@ The helper also works out what a login may do (`src/rules.rs`), from the setting
 
 **Known limit:** one process serves all connections, where OpenSSH has one for each. Someone who takes it over cannot log in as a user who is not there, but controls the connections of everybody who is, and of everybody who logs in after that. That process also holds the host keys.
 
+## Sessions that outlive their connection
+
+A client that asks for it can lose its link, log in again from any address, and go on with the same shell or command (`src/resume.rs`; `ssh` in stormshell-admin does). Other clients notice nothing: without the request, a session ends with its connection.
+
+- The client sends `STORMSSH_RESUME` as an environment variable before it starts the session: `start TOKEN`, and to come back `attach TOKEN COUNT`. The daemon answers with a failure if it will not do that, as OpenSSH does for an unknown variable.
+- Nothing is lost or doubled: `COUNT` is how much output the client has, and the answer begins with how much input arrived. The daemon keeps the last 4 MiB that it sent, and 4 MiB more while nobody is there. Then the program waits.
+- To come back takes a login as the same user with the same limits, so a key with a forced command does not reach the session of another key. The token alone opens nothing.
+- A session without a client ends after `SessionResumeTime` (default `1h`; `0` turns all this off). One that the client closes ends at once. A user has at most 64 of them, and none survives a restart of the daemon.
+- The subsystem `sessions@stormssh` lists the user's sessions, and ` end NUMBER` behind the name ends one. Root sees those of all users.
+
+The first process holds these sessions, like all others, so its known limit counts for them too.
+
 ## The old scp protocol
 
 `scp -O`, and `scp` before OpenSSH 9, start `scp` on the server. The daemon's program does that work when it is started under the name `scp` (`src/scp.rs`). If there is a link `bin/scp` next to the program, a login gets that directory at the end of its `PATH`, so an installed `scp` is used before it. It is only the server's side (`-t`, `-f`) and copies nothing by itself. It runs as the user, like any other command.

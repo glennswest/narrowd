@@ -222,6 +222,8 @@ pub struct AppConfig {
     /// All that the daemon says about itself: `SSH-2.0-` and this.
     pub server_version: String,
     pub inactivity_timeout: Duration,
+    /// How long a session waits for a client that lost its connection. 0: not at all.
+    pub session_resume_time: Duration,
     pub keepalive_interval: Duration,
     pub keepalive_max: usize,
     pub channel_buffer_size: usize,
@@ -314,6 +316,7 @@ impl AppConfig {
             penalties: PenaltyPolicy::default(),
             server_version: "ssh".to_string(),
             inactivity_timeout: Duration::from_secs(15 * 60),
+            session_resume_time: Duration::from_secs(60 * 60),
             keepalive_interval: Duration::from_secs(30),
             keepalive_max: 3,
             channel_buffer_size: 32,
@@ -566,6 +569,11 @@ impl AppConfig {
                         format!("invalid InactivityTimeout on line {line_number}")
                     })?;
                 }
+                "sessionresumetime" => {
+                    self.session_resume_time = parse_duration(values[0]).with_context(|| {
+                        format!("invalid SessionResumeTime on line {line_number}")
+                    })?;
+                }
                 "keepaliveinterval" => {
                     self.keepalive_interval = parse_duration(values[0]).with_context(|| {
                         format!("invalid KeepaliveInterval on line {line_number}")
@@ -745,10 +753,6 @@ impl AppConfig {
         let accounts = self.accounts.as_ref();
         #[cfg(unix)]
         if let Some(accounts) = accounts {
-            if accounts.rules.keys_files.is_none() {
-                let files = crate::executor::DEFAULT_KEYS_FILES.join(" ");
-                add("AuthorizedKeysFile", files);
-            }
             add("StrictModes", yes(accounts.strict_modes));
             if let Some(shell) = &accounts.shell {
                 add("Shell", shell.display().to_string());
@@ -815,6 +819,7 @@ impl AppConfig {
             ("KexStartTimeout", self.kex_start_timeout),
             ("AuthRejectionTime", self.auth_rejection_time),
             ("InactivityTimeout", self.inactivity_timeout),
+            ("SessionResumeTime", self.session_resume_time),
             ("KeepaliveInterval", self.keepalive_interval),
             (
                 "AuthorizedKeysReloadInterval",
@@ -852,7 +857,11 @@ impl AppConfig {
         add("LogLevel", self.log_level.to_string());
         #[cfg(unix)]
         if let Some(accounts) = accounts {
-            lines.extend(accounts.rules.describe());
+            let mut rules = accounts.rules.clone();
+            rules
+                .keys_files
+                .get_or_insert_with(|| crate::executor::DEFAULT_KEYS_FILES.map(String::from).to_vec());
+            lines.extend(rules.describe());
             // Last, because a block goes on to the next one.
             for block in &accounts.blocks {
                 lines.extend(block.describe());

@@ -23,9 +23,7 @@ use russh::keys::ssh_key::{Algorithm, Certificate, HashAlg, PublicKey, Signature
 use serde::{Deserialize, Serialize};
 use tokio::io::AsyncReadExt;
 
-use crate::rules::{
-    self, Attempt, KeyOptions, Limits, MatchBlock, RootLogin, Rules, unless_none,
-};
+use crate::rules::{self, Attempt, KeyOptions, Limits, MatchBlock, RootLogin, Rules, unless_none};
 
 pub const DEFAULT_KEYS_FILES: [&str; 2] = [".ssh/authorized_keys", ".ssh/authorized_keys2"];
 
@@ -88,9 +86,7 @@ impl Credential {
     fn key(&self) -> PublicKey {
         match self {
             Self::Key(key) => key.clone(),
-            Self::Certificate(certificate) => {
-                PublicKey::new(certificate.public_key().clone(), "")
-            }
+            Self::Certificate(certificate) => PublicKey::new(certificate.public_key().clone(), ""),
         }
     }
 }
@@ -198,8 +194,7 @@ pub struct Approved {
 /// The names of the user's groups.
 fn groups_of(user: &User) -> Result<Vec<String>> {
     let name = std::ffi::CString::new(user.name.as_str())?;
-    let groups =
-        nix::unistd::getgrouplist(&name, user.gid).context("failed to read the groups")?;
+    let groups = nix::unistd::getgrouplist(&name, user.gid).context("failed to read the groups")?;
     let mut names = Vec::new();
     for group in groups {
         // A group without a name cannot be meant by any rule.
@@ -235,10 +230,12 @@ impl AccountPolicy {
         let only_sftp = rules
             .limits(&self.limits, KeyOptions::default())
             .only_sftp();
-        if !only_sftp && matches!(
-            user.shell.file_name().and_then(|shell| shell.to_str()),
-            Some("nologin" | "false")
-        ) {
+        if !only_sftp
+            && matches!(
+                user.shell.file_name().and_then(|shell| shell.to_str()),
+                Some("nologin" | "false")
+            )
+        {
             bail!("the shell {} allows no login", user.shell.display());
         }
         let shell = match &self.shell {
@@ -422,9 +419,7 @@ impl AccountPolicy {
         };
         let mut refused = None;
         for line in key_lines(&text).take(self.max_entries) {
-            let (options, name) = line
-                .rsplit_once(char::is_whitespace)
-                .unwrap_or(("", line));
+            let (options, name) = line.rsplit_once(char::is_whitespace).unwrap_or(("", line));
             if names.iter().any(|own| own == name) {
                 match attempt.other_options(options.trim_end()) {
                     Ok(options) => return Ok(Some(options)),
@@ -944,7 +939,11 @@ mod tests {
             Some("echo 'Please login as admin'")
         );
         assert!(find(&text, OTHER).unwrap().unwrap().command.is_none());
-        for refused in ["from=\"10.0.0.0/8\"", "expiry-time=\"19700101\"", "new-limit"] {
+        for refused in [
+            "from=\"10.0.0.0/8\"",
+            "expiry-time=\"19700101\"",
+            "new-limit",
+        ] {
             let text = format!("{refused} {KEY}\n");
             assert!(find(&text, KEY).is_err(), "{refused}");
             // A later line can still approve it.
@@ -956,7 +955,10 @@ mod tests {
     fn a_new_root_belongs_to_root() {
         let root = TempDir::new().unwrap();
         let admin = account(root.path());
-        assert_eq!(chroot_path("/", &admin).unwrap(), Path::new("/"));
+        // Not every machine keeps its own root like that.
+        let about = fs::metadata("/").unwrap();
+        let is_safe = about.uid() == 0 && about.mode() & 0o022 == 0;
+        assert_eq!(chroot_path("/", &admin).is_ok(), is_safe);
         // This one and the directory above it are open to others.
         assert!(chroot_path("%h", &admin).is_err());
         assert!(chroot_path("/nonexistent/%u", &admin).is_err());
@@ -1115,11 +1117,26 @@ mod tests {
 
         let other = new_key(Algorithm::Ed25519);
         for (what, bad) in [
-            ("authority", certificate(&other, &key, &[name], CertType::User, always)),
-            ("name", certificate(&authority, &key, &["x"], CertType::User, always)),
-            ("no name", certificate(&authority, &key, &[], CertType::User, always)),
-            ("kind", certificate(&authority, &key, &[name], CertType::Host, always)),
-            ("past", certificate(&authority, &key, &[name], CertType::User, (0, 1000))),
+            (
+                "authority",
+                certificate(&other, &key, &[name], CertType::User, always),
+            ),
+            (
+                "name",
+                certificate(&authority, &key, &["x"], CertType::User, always),
+            ),
+            (
+                "no name",
+                certificate(&authority, &key, &[], CertType::User, always),
+            ),
+            (
+                "kind",
+                certificate(&authority, &key, &[name], CertType::Host, always),
+            ),
+            (
+                "past",
+                certificate(&authority, &key, &[name], CertType::User, (0, 1000)),
+            ),
             (
                 "future",
                 certificate(

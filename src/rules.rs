@@ -29,7 +29,8 @@ impl Place {
                 return Ok(None);
             }
             Ok(Some(
-                text.parse().with_context(|| format!("invalid port {text}"))?,
+                text.parse()
+                    .with_context(|| format!("invalid port {text}"))?,
             ))
         };
         let (host, number) = match text.strip_prefix('[') {
@@ -554,10 +555,7 @@ fn in_list(list: &str, mut matches: impl FnMut(&str) -> Result<bool>) -> Result<
 }
 
 /// The same, for a check that has to know whether the entry has a `!`.
-fn in_signed_list(
-    list: &str,
-    mut matches: impl FnMut(&str, bool) -> Result<bool>,
-) -> Result<bool> {
+fn in_signed_list(list: &str, mut matches: impl FnMut(&str, bool) -> Result<bool>) -> Result<bool> {
     let mut found = false;
     for entry in list.split(',') {
         let (entry, negated) = match entry.strip_prefix('!') {
@@ -937,8 +935,7 @@ impl Attempt<'_> {
 /// `YYYYMMDD[HHMM[SS]]` as seconds since 1970, in UTC with or without a `Z`.
 fn parse_time(text: &str) -> Result<u64> {
     let digits = text.strip_suffix(['Z', 'z']).unwrap_or(text);
-    if !matches!(digits.len(), 8 | 12 | 14) || !digits.bytes().all(|digit| digit.is_ascii_digit())
-    {
+    if !matches!(digits.len(), 8 | 12 | 14) || !digits.bytes().all(|digit| digit.is_ascii_digit()) {
         bail!("{text} is not YYYYMMDD[HHMM[SS]]");
     }
     let part = |from: usize, length: usize| -> i64 {
@@ -1043,7 +1040,12 @@ mod tests {
             assert_eq!(found.is_ok(), expected, "{from} {address}");
         }
         // Names are not looked up, and a wrong mask is not an address that never is.
-        for bad in ["host.example.com", "*,!bad.example.com", "*,!10.0.0.1/8", ""] {
+        for bad in [
+            "host.example.com",
+            "*,!bad.example.com",
+            "*,!10.0.0.1/8",
+            "",
+        ] {
             let options = format!("from=\"{bad}\"");
             assert!(key_options(&options, peer("10.0.0.1"), 0).is_err(), "{bad}");
         }
@@ -1055,7 +1057,14 @@ mod tests {
         assert_eq!(parse_time("20000229Z").unwrap(), 951_782_400);
         assert_eq!(parse_time("202612241030").unwrap(), 1_798_108_200);
         assert_eq!(parse_time("20261224103015Z").unwrap(), 1_798_108_215);
-        for bad in ["", "2026", "20261301", "20260229", "202612242400", "2026122x"] {
+        for bad in [
+            "",
+            "2026",
+            "20261301",
+            "20260229",
+            "202612242400",
+            "2026122x",
+        ] {
             assert!(parse_time(bad).is_err(), "{bad}");
         }
         let options = "expiry-time=\"20000229\",expiry-time=\"20300101\"";
@@ -1127,7 +1136,11 @@ mod tests {
         assert!(!bare.tty && !bare.forwarding && bare.command.is_none());
         let full = read(
             &[("force-command", "ls"), ("source-address", "10.0.0.0/8")],
-            &[("permit-pty", ""), ("permit-port-forwarding", ""), ("x@y", "")],
+            &[
+                ("permit-pty", ""),
+                ("permit-port-forwarding", ""),
+                ("x@y", ""),
+            ],
         )
         .unwrap();
         assert!(full.tty && full.forwarding);
@@ -1184,12 +1197,21 @@ mod tests {
         };
         let text = |text: &str| Some(text.to_string());
         let key = limits(&Rules::default(), "command=\"mine\",no-pty");
-        assert_eq!(run(&key, false, Some("ls")).unwrap(), (text("mine"), text("ls")));
+        assert_eq!(
+            run(&key, false, Some("ls")).unwrap(),
+            (text("mine"), text("ls"))
+        );
         assert_eq!(run(&key, false, None).unwrap(), (text("mine"), None));
         assert!(run(&key, true, None).is_err());
         assert!(key.check_sftp().is_err());
-        let settings = limits(&rules("ForceCommand theirs -a\nPermitExec no"), "command=\"mine\"");
-        assert_eq!(run(&settings, false, None).unwrap(), (text("theirs -a"), None));
+        let settings = limits(
+            &rules("ForceCommand theirs -a\nPermitExec no"),
+            "command=\"mine\"",
+        );
+        assert_eq!(
+            run(&settings, false, None).unwrap(),
+            (text("theirs -a"), None)
+        );
         let sftp = limits(&rules("ForceCommand internal-sftp"), "pty");
         assert!(sftp.check_sftp().is_ok() && run(&sftp, false, None).is_err());
         let open = limits(&rules("ForceCommand none"), "pty");
@@ -1202,7 +1224,10 @@ mod tests {
     fn the_first_block_that_matches_wins() {
         let mut blocks = Vec::new();
         for (line, text) in [
-            ("User admin,!root Address 10.0.0.0/8", "PermitTTY yes\nAllowUsers admin"),
+            (
+                "User admin,!root Address 10.0.0.0/8",
+                "PermitTTY yes\nAllowUsers admin",
+            ),
             ("Group wheel,adm*", "PermitTTY no\nForceCommand ls"),
             ("all", "ForceCommand none"),
         ] {
@@ -1217,12 +1242,25 @@ mod tests {
         let groups = ["users".to_string(), "admins".to_string()];
         let find = |user, address| rules_for(&base, &blocks, user, &groups, peer(address)).unwrap();
         let found = find("admin", "10.0.0.1");
-        assert_eq!((found.tty, found.command.as_deref()), (Some(true), Some("ls")));
+        assert_eq!(
+            (found.tty, found.command.as_deref()),
+            (Some(true), Some("ls"))
+        );
         assert_eq!(found.deny_users, base.deny_users);
         assert_eq!(find("admin", "192.0.2.1").tty, Some(false));
         let nobody = rules_for(&base, &blocks, "root", &[], peer("10.0.0.1")).unwrap();
-        assert_eq!((nobody.tty, nobody.command.as_deref()), (None, Some("none")));
-        for bad in ["", "User", "Host a", "all User a", "User a,", "Address host"] {
+        assert_eq!(
+            (nobody.tty, nobody.command.as_deref()),
+            (None, Some("none"))
+        );
+        for bad in [
+            "",
+            "User",
+            "Host a",
+            "all User a",
+            "User a,",
+            "Address host",
+        ] {
             let words = bad.split_whitespace().collect::<Vec<_>>();
             assert!(MatchBlock::parse(&words).is_err(), "{bad}");
         }
@@ -1231,11 +1269,8 @@ mod tests {
     #[test]
     fn deny_goes_before_allow() {
         let groups = ["wheel".to_string()];
-        let admits = |text: &str, user: &str| {
-            rules(text)
-                .admits(user, &groups, peer("10.0.0.1"))
-                .is_ok()
-        };
+        let admits =
+            |text: &str, user: &str| rules(text).admits(user, &groups, peer("10.0.0.1")).is_ok();
         assert!(admits("AllowUsers a* root", "admin"));
         assert!(!admits("AllowUsers a*\nDenyUsers admin", "admin"));
         assert!(admits("AllowUsers admin@10.0.0.*", "admin"));

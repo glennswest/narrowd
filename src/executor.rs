@@ -53,9 +53,9 @@ use tokio::process::{ChildStdin, Command};
 use tokio::sync::{mpsc, oneshot};
 
 #[cfg(unix)]
-use crate::accounts::{Approved, UsedSessions};
-#[cfg(unix)]
 pub use crate::accounts::{AccountPolicy, DEFAULT_KEYS_FILES, LoginProof, become_user};
+#[cfg(unix)]
+use crate::accounts::{Approved, UsedSessions};
 use crate::config::ExecMode;
 use crate::rules::Limits;
 use crate::sftp::LocalSftp;
@@ -2513,7 +2513,6 @@ impl From<SerializablePtySize> for PtySize {
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
-    use crate::rules::{KeyOptions, Rules};
 
     #[cfg(unix)]
     use std::fs::File;
@@ -2937,8 +2936,10 @@ mod windows_tests {
         };
         state.manage_accounts(policy("mine")).unwrap();
         assert!(state.manage_accounts(policy("/tmp/theirs")).is_err());
-        assert_eq!(state.accounts().unwrap().rules.keys_files,
-            Some(vec!["mine".to_string()]));
+        assert_eq!(
+            state.accounts().unwrap().rules.keys_files,
+            Some(vec!["mine".to_string()])
+        );
     }
 
     #[tokio::test]

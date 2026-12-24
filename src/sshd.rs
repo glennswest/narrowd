@@ -23,7 +23,7 @@ use russh::server::{self, Auth, Msg, Session};
 use russh::{Channel, ChannelId, ChannelMsg, MethodKind, MethodSet};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::oneshot;
+use tokio::sync::{mpsc, oneshot};
 use tokio::time::{Instant as TokioInstant, Sleep, timeout};
 
 use crate::admission::{AdmissionConfig, AdmissionController, AdmissionGuard, PenaltyReason};
@@ -37,6 +37,7 @@ use crate::executor::{
 };
 use crate::log_limiter::{LogDecision, LogKey, LogLimiter};
 use crate::metrics::ServerMetrics;
+use crate::resume::{self, Program, Sessions, Wish};
 use crate::rules::{INTERNAL_SFTP, Limits};
 use crate::sandbox;
 
@@ -154,6 +155,8 @@ struct AppState {
     admission: AdmissionController,
     log_limiter: LogLimiter,
     metrics: ServerMetrics,
+    /// Those that can go on after their connection.
+    sessions: Sessions,
 }
 
 impl AppState {
@@ -245,6 +248,7 @@ impl AppState {
             admission: AdmissionController::new(AdmissionConfig::from_app_config(&config)),
             log_limiter: LogLimiter::new(Duration::from_secs(30), 4096),
             metrics: ServerMetrics::new(4096),
+            sessions: Sessions::default(),
             config,
             host_keys,
             host_certificates,
@@ -780,6 +784,7 @@ struct PendingChannel {
     channel: Channel<Msg>,
     pty: Option<PtyRequest>,
     env: BTreeMap<String, String>,
+    resume: Option<Wish>,
 }
 
 #[derive(Clone)]
@@ -1075,6 +1080,7 @@ impl server::Handler for ClientHandler {
                 channel,
                 pty: None,
                 env: connection_env(self.peer, self.local),
+                resume: None,
             },
         );
         reply.accept().await;
@@ -1148,6 +1154,25 @@ impl server::Handler for ClientHandler {
         variable_value: &str,
         session: &mut Session,
     ) -> Result<(), Self::Error> {
+        if variable_name == resume::VARIABLE {
+            let login = self.login()?;
+            let wish = Wish::parse(variable_value).filter(|wish| {
+                !self.state.config.session_resume_time.is_zero()
+                    && !login.limits.only_sftp()
+                    && self
+                        .state
+                        .sessions
+                        .grants(&login.username, &login.limits, wish)
+            });
+            if wish.is_some() {
+                self.channel_mut(channel)?.resume = wish;
+                session.channel_success(channel)?;
+            } else {
+                session.channel_failure(channel)?;
+            }
+            return Ok(());
+        }
+
         if !is_env_allowed(variable_name) {
             warn!("rejected env {variable_name} on channel {channel:?}");
             session.channel_failure(channel)?;
@@ -1200,7 +1225,7 @@ impl server::Handler for ClientHandler {
         session: &mut Session,
     ) -> Result<(), Self::Error> {
         let pending = self.take_channel(channel)?;
-        match launch_shell(self.login()?, pending).await {
+        match self.launch_shell(pending).await {
             Ok(()) => {
                 session.channel_success(channel)?;
             }
@@ -1225,7 +1250,7 @@ impl server::Handler for ClientHandler {
 
         let pending = self.take_channel(channel)?;
         let command = String::from_utf8_lossy(data).to_string();
-        match launch_exec(self.login()?, pending, command).await {
+        match self.launch_exec(pending, command).await {
             Ok(()) => {
                 session.channel_success(channel)?;
             }
@@ -1243,13 +1268,33 @@ impl server::Handler for ClientHandler {
         name: &str,
         session: &mut Session,
     ) -> Result<(), Self::Error> {
+        if let Some(order) = name.strip_prefix(SESSIONS_SUBSYSTEM) {
+            let login = self.login()?;
+            // A login for one command has no say about the others.
+            if login.limits.command.is_some() || !login.limits.allows_exec() {
+                session.channel_failure(channel)?;
+                return Ok(());
+            }
+            let channel = self.take_channel(channel)?.channel;
+            session.channel_success(channel.id())?;
+            let sessions = self.state.sessions.clone();
+            let order = order.trim().to_string();
+            tokio::spawn(async move {
+                if let Err(err) = manage_sessions(&sessions, &login.username, &order, &channel).await
+                {
+                    debug!("no answer about sessions: {err:#}");
+                }
+            });
+            return Ok(());
+        }
+
         if name != "sftp" || !self.login()?.limits.sftp {
             session.channel_failure(channel)?;
             return Ok(());
         }
 
         let pending = self.take_channel(channel)?;
-        match launch_subsystem(self.login()?, pending).await {
+        match self.launch_subsystem(pending).await {
             Ok(()) => {
                 session.channel_success(channel)?;
             }
@@ -1362,59 +1407,155 @@ impl server::Handler for ClientHandler {
     }
 }
 
-async fn launch_shell(login: Arc<Login>, pending: PendingChannel) -> Result<()> {
-    if login.limits.only_sftp() {
-        return launch_sftp(login, pending).await;
-    }
-    launch_process(login, pending, None).await
-}
+/// Lists the user's sessions. With ` end NUMBER` behind it, it ends one.
+const SESSIONS_SUBSYSTEM: &str = "sessions@stormssh";
 
-async fn launch_exec(login: Arc<Login>, pending: PendingChannel, command: String) -> Result<()> {
-    if login.limits.only_sftp() {
-        return launch_sftp(login, pending).await;
-    }
-    launch_process(login, pending, Some(command)).await
-}
-
-async fn launch_subsystem(login: Arc<Login>, pending: PendingChannel) -> Result<()> {
-    if login.limits.command.is_some() && !login.limits.only_sftp() {
-        // The executor puts the forced command in the place of this one.
-        return launch_process(login, pending, Some(INTERNAL_SFTP.to_string())).await;
-    }
-    launch_sftp(login, pending).await
-}
-
-async fn launch_sftp(login: Arc<Login>, pending: PendingChannel) -> Result<()> {
-    let stream = login.executor.start_sftp().await?;
-    tokio::spawn(async move {
-        if let Err(err) = bridge_sftp_channel(pending.channel, stream).await {
-            debug!("sftp proxy ended: {err:#}");
-        }
-    });
-    Ok(())
-}
-
-async fn launch_process(
-    login: Arc<Login>,
-    pending: PendingChannel,
-    command: Option<String>,
+async fn manage_sessions(
+    sessions: &Sessions,
+    user: &str,
+    order: &str,
+    channel: &Channel<Msg>,
 ) -> Result<()> {
-    let request = ProcessRequest {
-        pty: pending.pty.as_ref().map(to_executor_pty_request),
-        env: build_child_env(
-            &login,
-            &pending.env,
-            pending.pty.as_ref().map(|pty| pty.term.as_str()),
-        ),
-        command,
+    let status = if order.is_empty() {
+        channel.data_bytes(sessions.list(user)).await?;
+        0
+    } else {
+        let id = order.strip_prefix("end ").and_then(|id| id.parse().ok());
+        match id {
+            Some(id) if sessions.end(user, id).await => 0,
+            _ => 1,
+        }
     };
-    let stream = login.executor.start_process(request).await?;
+    channel.exit_status(status).await?;
+    channel.eof().await?;
+    channel.close().await?;
+    Ok(())
+}
+
+impl ClientHandler {
+    async fn launch_shell(&self, pending: PendingChannel) -> Result<()> {
+        if self.login()?.limits.only_sftp() {
+            return self.launch_sftp(pending).await;
+        }
+        self.launch_process(pending, None).await
+    }
+
+    async fn launch_exec(&self, pending: PendingChannel, command: String) -> Result<()> {
+        if self.login()?.limits.only_sftp() {
+            return self.launch_sftp(pending).await;
+        }
+        self.launch_process(pending, Some(command)).await
+    }
+
+    async fn launch_subsystem(&self, pending: PendingChannel) -> Result<()> {
+        let limits = &self.login()?.limits;
+        if limits.command.is_some() && !limits.only_sftp() {
+            // The executor puts the forced command in the place of this one.
+            return self
+                .launch_process(pending, Some(INTERNAL_SFTP.to_string()))
+                .await;
+        }
+        self.launch_sftp(pending).await
+    }
+
+    async fn launch_sftp(&self, pending: PendingChannel) -> Result<()> {
+        let stream = self.login()?.executor.start_sftp().await?;
+        tokio::spawn(async move {
+            if let Err(err) = bridge_sftp_channel(pending.channel, stream).await {
+                debug!("sftp proxy ended: {err:#}");
+            }
+        });
+        Ok(())
+    }
+
+    async fn launch_process(&self, pending: PendingChannel, command: Option<String>) -> Result<()> {
+        let login = self.login()?;
+        let (user, limits) = (&login.username, &login.limits);
+        let peer = peer_label(self.peer);
+        let token = match pending.resume {
+            Some(Wish::Attach(token, received)) => {
+                let place = (token, received);
+                let sessions = &self.state.sessions;
+                if !sessions
+                    .attach(user, limits, place, pending.channel, peer)
+                    .await
+                {
+                    anyhow::bail!("the session is gone, or its output is");
+                }
+                return Ok(());
+            }
+            Some(Wish::Start(token)) => Some(token),
+            None => None,
+        };
+        let request = ProcessRequest {
+            pty: pending.pty.as_ref().map(to_executor_pty_request),
+            env: build_child_env(
+                &login,
+                &pending.env,
+                pending.pty.as_ref().map(|pty| pty.term.as_str()),
+            ),
+            command: command.clone(),
+        };
+        let stream = login.executor.start_process(request).await?;
+        let Some(token) = token else {
+            tokio::spawn(async move {
+                if let Err(err) = bridge_process_channel(pending.channel, stream).await {
+                    debug!("process channel bridge ended: {err:#}");
+                }
+            });
+            return Ok(());
+        };
+        let (inputs, outputs) = process_queues(stream);
+        let program = Program {
+            inputs,
+            outputs,
+            command,
+            time: self.state.config.session_resume_time,
+            _login: login.clone(),
+        };
+        self.state
+            .sessions
+            .start(user, limits, token, pending.channel, peer, program);
+        Ok(())
+    }
+}
+
+/// The program's input and output, for a session that has to choose between them.
+fn process_queues(
+    stream: ServiceStream,
+) -> (mpsc::Sender<ProcessInput>, mpsc::Receiver<ProcessOutput>) {
+    let (mut stream_read, mut stream_write) = tokio::io::split(stream);
+    let (inputs, mut next_input) = mpsc::channel(8);
+    let (output, outputs) = mpsc::channel(8);
     tokio::spawn(async move {
-        if let Err(err) = bridge_process_channel(pending.channel, stream).await {
-            debug!("process channel bridge ended: {err:#}");
+        while let Some(message) = next_input.recv().await {
+            if send_process_message(&mut stream_write, &message)
+                .await
+                .is_err()
+            {
+                break;
+            }
+        }
+        let _ = stream_write.shutdown().await;
+    });
+    tokio::spawn(async move {
+        loop {
+            match read_process_message(&mut stream_read).await {
+                Ok(Some(message)) => {
+                    if output.send(message).await.is_err() {
+                        break;
+                    }
+                }
+                Ok(None) => break,
+                // Reset, when the program has left some of its input unread.
+                Err(err) => {
+                    debug!("process stream ended: {err:#}");
+                    break;
+                }
+            }
         }
     });
-    Ok(())
+    (inputs, outputs)
 }
 
 /// scp and sftp take a session without an exit status for a failed one.
@@ -1493,45 +1634,38 @@ async fn handle_process_input(
     stream_write: &mut tokio::io::WriteHalf<ServiceStream>,
 ) -> Result<()> {
     while let Some(message) = chan_read.wait().await {
-        match message {
-            ChannelMsg::Data { data } => {
-                send_process_message(stream_write, &ProcessInput::Data(data.to_vec())).await?;
-            }
-            ChannelMsg::Signal { signal } => {
-                if let Some(signal) = executor::map_signal(&signal) {
-                    send_process_message(stream_write, &ProcessInput::Signal(signal)).await?;
-                }
-            }
-            ChannelMsg::WindowChange {
-                col_width,
-                row_height,
-                pix_width,
-                pix_height,
-            } => {
-                send_process_message(
-                    stream_write,
-                    &ProcessInput::Resize(SerializablePtySize {
-                        rows: clamp_dimension(row_height),
-                        cols: clamp_dimension(col_width),
-                        pixel_width: clamp_dimension(pix_width),
-                        pixel_height: clamp_dimension(pix_height),
-                    }),
-                )
-                .await?;
-            }
-            ChannelMsg::Eof => {
-                send_process_message(stream_write, &ProcessInput::Eof).await?;
-            }
-            ChannelMsg::Close => {
-                let _ = send_process_message(stream_write, &ProcessInput::Close).await;
-                break;
-            }
-            _ => {}
+        if matches!(message, ChannelMsg::Close) {
+            let _ = send_process_message(stream_write, &ProcessInput::Close).await;
+            break;
+        }
+        if let Some(input) = to_process_input(message) {
+            send_process_message(stream_write, &input).await?;
         }
     }
 
     let _ = stream_write.shutdown().await;
     Ok(())
+}
+
+/// What the program gets of a client's message, except for the end of the channel.
+pub(crate) fn to_process_input(message: ChannelMsg) -> Option<ProcessInput> {
+    match message {
+        ChannelMsg::Data { data } => Some(ProcessInput::Data(data.to_vec())),
+        ChannelMsg::Signal { signal } => executor::map_signal(&signal).map(ProcessInput::Signal),
+        ChannelMsg::WindowChange {
+            col_width,
+            row_height,
+            pix_width,
+            pix_height,
+        } => Some(ProcessInput::Resize(SerializablePtySize {
+            rows: clamp_dimension(row_height),
+            cols: clamp_dimension(col_width),
+            pixel_width: clamp_dimension(pix_width),
+            pixel_height: clamp_dimension(pix_height),
+        })),
+        ChannelMsg::Eof => Some(ProcessInput::Eof),
+        _ => None,
+    }
 }
 
 async fn send_process_message<W>(writer: &mut W, message: &ProcessInput) -> Result<()>
@@ -2121,9 +2255,8 @@ mod tests {
     #[test]
     fn uses_only_certificates_of_its_host_keys() {
         use ssh_key::certificate::{Builder, CertType};
-        let new = || {
-            PrivateKey::random(&mut UnwrapErr(getrandom::SysRng), Algorithm::Ed25519).unwrap()
-        };
+        let new =
+            || PrivateKey::random(&mut UnwrapErr(getrandom::SysRng), Algorithm::Ed25519).unwrap();
         let (authority, own, other) = (new(), new(), new());
         let root = tempfile::TempDir::new().unwrap();
         let mut paths = vec![root.path().join("missing")];
@@ -2193,6 +2326,7 @@ mod tests {
                 authorized_keys_reload_interval,
             ),
             log_limiter: LogLimiter::new(Duration::from_secs(30), 64),
+            sessions: Sessions::default(),
             metrics: ServerMetrics::new(64),
         };
 
