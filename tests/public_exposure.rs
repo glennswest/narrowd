@@ -803,7 +803,7 @@ PermitExec yes
 SftpEnabled yes
 AllowTcpForwarding yes
 AllowRemoteForwarding yes
-GatewayPorts yes
+GatewayPorts no
 LogLevel debug
 ",
         host_key.display(),
