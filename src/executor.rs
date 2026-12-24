@@ -52,7 +52,9 @@ use tokio::process::{ChildStdin, Command};
 use tokio::sync::{mpsc, oneshot};
 
 #[cfg(unix)]
-pub use crate::accounts::{AccountPolicy, DEFAULT_KEYS_FILES, become_user};
+pub use crate::accounts::{AccountPolicy, DEFAULT_KEYS_FILES, LoginProof, become_user};
+#[cfg(unix)]
+use crate::accounts::UsedSessions;
 use crate::config::ExecMode;
 use crate::sftp::LocalSftp;
 
@@ -190,6 +192,7 @@ enum ExecutorRequest {
     OpenLogin {
         request_id: u64,
         user: String,
+        proof: LoginProof,
     },
     StartProcess {
         request_id: u64,
@@ -283,6 +286,7 @@ struct ExecutorState {
     writer: Arc<Mutex<ControlWriter>>,
     hello: Option<ExecutorHello>,
     accounts: Option<AccountPolicy>,
+    used_sessions: UsedSessions,
     remote_forwards: HashMap<u64, tokio::task::JoinHandle<()>>,
 }
 
@@ -329,12 +333,13 @@ pub async fn run_from_control_stdin() -> Result<()> {
         writer,
         hello: None,
         accounts: None,
+        used_sessions: UsedSessions::default(),
         remote_forwards: HashMap::new(),
     };
 
     while let Some((request, attached_fd)) = request_rx.recv().await {
         match request {
-            ExecutorRequest::Accounts(accounts) => state.accounts = Some(accounts),
+            ExecutorRequest::Accounts(accounts) => state.manage_accounts(accounts)?,
             ExecutorRequest::CheckKey {
                 request_id,
                 user,
@@ -345,7 +350,11 @@ pub async fn run_from_control_stdin() -> Result<()> {
                     .and_then(|policy| policy.check_key(&user, &key));
                 state.send_request_result(request_id, result.map(|_| ResponseDetail::Empty))?;
             }
-            ExecutorRequest::OpenLogin { request_id, user } => match state.open_login(&user) {
+            ExecutorRequest::OpenLogin {
+                request_id,
+                user,
+                proof,
+            } => match state.open_login(&user, &proof) {
                 Ok((detail, control)) => state.send_response(
                     &ExecutorResponse::RequestOk { request_id, detail },
                     Some(control),
@@ -353,6 +362,9 @@ pub async fn run_from_control_stdin() -> Result<()> {
                 Err(err) => state.send_request_result(request_id, Err(err))?,
             },
             ExecutorRequest::Hello(hello) => {
+                if state.hello.is_some() {
+                    anyhow::bail!("the settings of an executor cannot be changed");
+                }
                 state.hello = Some(hello);
                 state.send_response(&ExecutorResponse::HelloAck, None)?;
             }
@@ -556,11 +568,12 @@ impl ExecutorClient {
         }
     }
 
-    pub async fn open_login(&self, user: &str) -> Result<OpenedLogin> {
+    pub async fn open_login(&self, user: &str, proof: LoginProof) -> Result<OpenedLogin> {
         let request_id = self.inner.next_request_id();
         let request = ExecutorRequest::OpenLogin {
             request_id,
             user: user.to_string(),
+            proof,
         };
         let packet = self.inner.request_packet(request, None).await?;
         match (packet.message, packet.attached_fd) {
@@ -933,9 +946,28 @@ impl ExecutorState {
             .ok_or_else(|| anyhow!("this executor decides about no logins"))
     }
 
+    /// Once, before the process that asks reads the network. After that it may be
+    /// somebody else who asks, for a policy that approves their key.
+    fn manage_accounts(&mut self, accounts: AccountPolicy) -> Result<()> {
+        if self.accounts.is_some() {
+            anyhow::bail!("the settings of an executor cannot be changed");
+        }
+        self.accounts = Some(accounts);
+        Ok(())
+    }
+
     /// Start an executor that becomes the user before it does anything else.
-    fn open_login(&self, user: &str) -> Result<(ResponseDetail, OwnedFd)> {
-        let account = self.accounts()?.account(user)?;
+    fn open_login(
+        &mut self,
+        user: &str,
+        proof: &LoginProof,
+    ) -> Result<(ResponseDetail, OwnedFd)> {
+        let mut used = std::mem::take(&mut self.used_sessions);
+        let checked = self
+            .accounts()
+            .and_then(|policy| policy.check_login(user, proof, &mut used));
+        self.used_sessions = used;
+        let account = checked?;
         let exec_mode = self
             .hello
             .as_ref()
@@ -2667,6 +2699,35 @@ mod windows_tests {
         let long = "a".repeat(MAX_CONTROL_MESSAGE_SIZE);
         let refused = writer.send(&long, None).unwrap_err();
         assert!(refused.to_string().contains("too long"));
+    }
+
+    #[test]
+    fn the_policy_for_logins_is_set_once() {
+        let (control, _other) = socketpair(
+            AddressFamily::Unix,
+            SockType::SeqPacket,
+            None,
+            SockFlag::empty(),
+        )
+        .unwrap();
+        let mut state = ExecutorState {
+            writer: Arc::new(Mutex::new(ControlWriter { fd: control })),
+            hello: None,
+            accounts: None,
+            used_sessions: UsedSessions::default(),
+            remote_forwards: HashMap::new(),
+        };
+        let policy = |file: &str| AccountPolicy {
+            keys_files: vec![file.to_string()],
+            allow_users: Vec::new(),
+            strict_modes: true,
+            max_size: 1,
+            max_entries: 1,
+            shell: None,
+        };
+        state.manage_accounts(policy("mine")).unwrap();
+        assert!(state.manage_accounts(policy("/tmp/theirs")).is_err());
+        assert_eq!(state.accounts().unwrap().keys_files, ["mine"]);
     }
 
     #[tokio::test]

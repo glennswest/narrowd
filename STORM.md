@@ -43,7 +43,9 @@ Three kinds of process do this (`src/accounts.rs`, `src/executor.rs`):
 2. A helper as root that reads accounts and key files. It decides about each key, and for a login it starts the third.
 3. One helper for each login. It becomes the user before it does anything else, runs the user's programs, SFTP and forwarding, and ends with the connection.
 
-**Known limit:** the first process verifies the client's signature and tells the second who has logged in. Someone who takes over the first process can therefore ask for a login as any user. The sandbox makes that harder and does not prevent it. OpenSSH's monitor verifies the signature itself.
+The helper trusts the first process with nothing, because that one reads what strangers send. For a login it wants what the client signed, and verifies the signature, the user name in it and the key again. A signature opens one login: the helper remembers the last 65536 sessions. It takes its settings once, at the start.
+
+**Known limit:** one process serves all connections, where OpenSSH has one for each. Someone who takes it over cannot log in as a user who is not there, but controls the connections of everybody who is, and of everybody who logs in after that. That process also holds the host keys.
 
 ## Clients that do not log in
 
