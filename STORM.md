@@ -44,3 +44,26 @@ Three kinds of process do this (`src/accounts.rs`, `src/executor.rs`):
 3. One helper for each login. It becomes the user before it does anything else, runs the user's programs, SFTP and forwarding, and ends with the connection.
 
 **Known limit:** the first process verifies the client's signature and tells the second who has logged in. Someone who takes over the first process can therefore ask for a login as any user. The sandbox makes that harder and does not prevent it. OpenSSH's monitor verifies the signature itself.
+
+## Clients that do not log in
+
+A connection that ends without a login makes the daemon refuse its source for a while, before any key exchange. This replaces upstream's ban after eight failures.
+
+| Setting | Default | |
+|---|---|---|
+| `PerSourcePenalties` | `authfail:5s grace-exceeded:10s crash:10s max:1h` | The first time for a failed login, for no login in time, and for a client that breaks the protocol. `no` turns it off |
+| `PerSourcePenaltyExemptList` | empty | Networks that get no penalty |
+| `PerSourceNetBlockSize` | `32:64` | What one source is: an IPv4 address, an IPv6 /64 |
+| `MaxStartups` | `16` | Connections without a login: `full`, or OpenSSH's `begin:rate:full` |
+| `MaxAuthTries` | `4` | |
+| `ServerVersion` | `ssh` | What follows `SSH-2.0-` in the banner |
+
+- The time doubles with each such connection, and loses one step for every ten minutes without one. A login ends it. OpenSSH adds the times up instead.
+- One connection counts once, whatever number of keys it tries. A client that connects and leaves, as a health check does, gets no penalty.
+- 16384 sources are remembered. Under a flood the ones whose penalty ends first are forgotten.
+- Each penalty is logged: `event=penalty source=192.0.2.1/32 reason=authfail seconds=5 failures=1`.
+- `narrowd -T` prints the settings that are in force.
+
+Everybody behind one address is one source, and one login ends the penalty for all of them.
+
+The banner names no software. An unknown user, a user without the key and a refused account get the same answer after the same time. The list of algorithms is the same on every connection, but it still differs from OpenSSH's, so a scanner can tell that this is another server.

@@ -27,6 +27,10 @@ struct Cli {
     #[arg(long)]
     check_config: bool,
 
+    /// Print the settings that are in force and exit.
+    #[arg(short = 'T', long)]
+    print_config: bool,
+
     /// Print a sample config and exit.
     #[arg(long)]
     print_sample_config: bool,
@@ -120,6 +124,10 @@ async fn run_cli(cli: Cli) -> Result<()> {
     }
 
     let config = AppConfig::load(cli.config)?;
+    if cli.print_config {
+        print!("{}", config.describe());
+        return Ok(());
+    }
     logging::init(config.log_level, cli.log_file)?;
 
     if cli.check_config {

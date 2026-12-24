@@ -352,7 +352,7 @@ async fn rejects_connections_over_per_ip_unauth_limit_before_banner() -> Result<
 }
 
 #[tokio::test]
-async fn repeated_auth_failures_trigger_temporary_bans() -> Result<()> {
+async fn failed_logins_are_refused_for_longer_each_time() -> Result<()> {
     let tempdir = TempDir::new()?;
     let good_key = generate_ed25519_key()?;
     let wrong_key = Arc::new(generate_ed25519_key()?);
@@ -363,16 +363,15 @@ async fn repeated_auth_failures_trigger_temporary_bans() -> Result<()> {
         config.max_unauth_connections_per_subnet = 8;
         config.new_connections_per_minute_per_ip = 60;
         config.new_connections_burst_per_ip = 8;
-        config.auth_failure_ban_threshold = 2;
-        config.auth_failure_ban_window = Duration::from_secs(5);
-        config.auth_failure_ban_duration = Duration::from_millis(500);
+        config.penalties.enabled = true;
+        config.penalties.authentication_failed = Duration::from_millis(400);
         config.auth_rejection_time = Duration::from_millis(20);
         config.client_banner_timeout = Duration::from_millis(500);
         config.login_grace_time = Duration::from_millis(500);
     })?;
     let (addr, task) = spawn_server(config).await?;
 
-    for _ in 0..2 {
+    for wait in [400, 800] {
         let mut session = connect_client(addr).await?;
         let auth = session
             .authenticate_publickey(
@@ -382,16 +381,14 @@ async fn repeated_auth_failures_trigger_temporary_bans() -> Result<()> {
             .await?;
         assert!(!auth.success(), "wrong key should not authenticate");
         drop(session);
-        sleep(Duration::from_millis(50)).await;
+        sleep(Duration::from_millis(wait - 200)).await;
+        let mut refused = TcpStream::connect(addr).await?;
+        expect_close_without_banner(&mut refused, Duration::from_millis(150)).await?;
+        sleep(Duration::from_millis(400)).await;
     }
 
-    let mut banned = TcpStream::connect(addr).await?;
-    expect_close_without_banner(&mut banned, Duration::from_millis(300)).await?;
-
-    sleep(Duration::from_millis(650)).await;
     let mut recovered = TcpStream::connect(addr).await?;
-    let banner = read_banner(&mut recovered).await?;
-    assert!(banner.starts_with(b"SSH-2.0-"));
+    assert_eq!(read_banner(&mut recovered).await?, b"SSH-2.0-ssh\r\n");
 
     task.abort();
     Ok(())
@@ -407,7 +404,6 @@ async fn repeated_auth_rejects_are_log_limited() -> Result<()> {
     let config = test_config(&tempdir, "", |config| {
         config.client_banner_timeout = Duration::from_millis(500);
         config.login_grace_time = Duration::from_secs(1);
-        config.auth_failure_ban_threshold = 64;
         config.new_connections_per_minute_per_ip = 120;
         config.new_connections_burst_per_ip = 16;
     })?;
@@ -599,6 +595,8 @@ fn test_config(
     config.auth_rejection_time = Duration::from_millis(10);
     config.keepalive_interval = Duration::from_secs(1);
     config.keepalive_max = 2;
+    // All clients of these tests have one address.
+    config.penalties.enabled = false;
     adjust(&mut config);
     Ok(config)
 }

@@ -6,6 +6,8 @@ use anyhow::{Context, Result, bail};
 use log::LevelFilter;
 use serde::{Deserialize, Serialize};
 
+use crate::admission::PenaltyPolicy;
+
 pub const SAMPLE_CONFIG: &str = "\
 # narrowd sample config
 # single-user SSH daemon
@@ -34,11 +36,11 @@ NewConnectionsBurstPerIp 4
 LoginGraceTime 15s
 ClientBannerTimeout 5s
 KexStartTimeout 5s
-MaxAuthAttempts 4
+MaxAuthTries 4
 AuthRejectionTime 2s
-AuthFailureBanThreshold 8
-AuthFailureBanWindow 10m
-AuthFailureBanDuration 15m
+PerSourcePenalties authfail:5s grace-exceeded:10s crash:10s max:1h
+PerSourceNetBlockSize 32:64
+ServerVersion ssh
 InactivityTimeout 15m
 KeepaliveInterval 30s
 KeepaliveMax 3
@@ -206,9 +208,15 @@ pub struct AppConfig {
     pub kex_start_timeout: Duration,
     pub max_auth_attempts: usize,
     pub auth_rejection_time: Duration,
-    pub auth_failure_ban_threshold: usize,
-    pub auth_failure_ban_window: Duration,
-    pub auth_failure_ban_duration: Duration,
+    /// `MaxStartups`: with `max_unauth_connections_global` as its last number.
+    pub startups_begin: usize,
+    pub startups_rate: u8,
+    /// The part of an address that is one source.
+    pub source_prefix_v4: u8,
+    pub source_prefix_v6: u8,
+    pub penalties: PenaltyPolicy,
+    /// All that the daemon says about itself: `SSH-2.0-` and this.
+    pub server_version: String,
     pub inactivity_timeout: Duration,
     pub keepalive_interval: Duration,
     pub keepalive_max: usize,
@@ -295,9 +303,12 @@ impl AppConfig {
             kex_start_timeout: Duration::from_secs(5),
             max_auth_attempts: 4,
             auth_rejection_time: Duration::from_secs(2),
-            auth_failure_ban_threshold: 8,
-            auth_failure_ban_window: Duration::from_secs(10 * 60),
-            auth_failure_ban_duration: Duration::from_secs(15 * 60),
+            startups_begin: usize::MAX,
+            startups_rate: 100,
+            source_prefix_v4: 32,
+            source_prefix_v6: 64,
+            penalties: PenaltyPolicy::default(),
+            server_version: "ssh".to_string(),
             inactivity_timeout: Duration::from_secs(15 * 60),
             keepalive_interval: Duration::from_secs(30),
             keepalive_max: 3,
@@ -473,9 +484,9 @@ impl AppConfig {
                         format!("invalid KexStartTimeout on line {line_number}")
                     })?;
                 }
-                "maxauthattempts" => {
+                "maxauthattempts" | "maxauthtries" => {
                     self.max_auth_attempts = values[0].parse::<usize>().with_context(|| {
-                        format!("invalid MaxAuthAttempts on line {line_number}")
+                        format!("invalid MaxAuthTries on line {line_number}")
                     })?;
                 }
                 "authrejectiontime" => {
@@ -483,23 +494,47 @@ impl AppConfig {
                         format!("invalid AuthRejectionTime on line {line_number}")
                     })?;
                 }
-                "authfailurebanthreshold" => {
-                    self.auth_failure_ban_threshold =
-                        values[0].parse::<usize>().with_context(|| {
-                            format!("invalid AuthFailureBanThreshold on line {line_number}")
+                "maxstartups" => {
+                    self.parse_max_startups(values[0])
+                        .with_context(|| format!("invalid MaxStartups on line {line_number}"))?;
+                }
+                "persourcepenalties" => {
+                    self.parse_penalties(&values).with_context(|| {
+                        format!("invalid PerSourcePenalties on line {line_number}")
+                    })?;
+                }
+                "persourcepenaltyexemptlist" => {
+                    self.penalties.exempt = values
+                        .iter()
+                        .flat_map(|value| value.split(','))
+                        .filter(|value| !value.is_empty())
+                        .map(str::parse)
+                        .collect::<Result<_>>()
+                        .with_context(|| {
+                            format!("invalid PerSourcePenaltyExemptList on line {line_number}")
                         })?;
                 }
-                "authfailurebanwindow" => {
-                    self.auth_failure_ban_window =
-                        parse_duration(values[0]).with_context(|| {
-                            format!("invalid AuthFailureBanWindow on line {line_number}")
+                "persourcenetblocksize" => {
+                    let (v4, v6) = values[0].split_once(':').unwrap_or((values[0], "64"));
+                    (self.source_prefix_v4, self.source_prefix_v6) = v4
+                        .parse::<u8>()
+                        .ok()
+                        .zip(v6.parse::<u8>().ok())
+                        .filter(|(v4, v6)| *v4 <= 32 && *v6 <= 128)
+                        .with_context(|| {
+                            format!("invalid PerSourceNetBlockSize on line {line_number}")
                         })?;
                 }
-                "authfailurebanduration" => {
-                    self.auth_failure_ban_duration =
-                        parse_duration(values[0]).with_context(|| {
-                            format!("invalid AuthFailureBanDuration on line {line_number}")
-                        })?;
+                "serverversion" => {
+                    // RFC 4253 4.2: printable, no space and no minus sign.
+                    let name = values[0];
+                    if values.len() != 1
+                        || name.len() > 64
+                        || !name.bytes().all(|byte| byte.is_ascii_graphic() && byte != b'-')
+                    {
+                        bail!("invalid ServerVersion on line {line_number}");
+                    }
+                    self.server_version = name.to_string();
                 }
                 "inactivitytimeout" => {
                     self.inactivity_timeout = parse_duration(values[0]).with_context(|| {
@@ -587,6 +622,180 @@ impl AppConfig {
             self.host_keys = host_keys;
         }
         Ok(())
+    }
+}
+
+impl AppConfig {
+    /// `full`, or `begin:rate:full` as in OpenSSH.
+    fn parse_max_startups(&mut self, value: &str) -> Result<()> {
+        let numbers = value
+            .split(':')
+            .map(str::parse::<usize>)
+            .collect::<Result<Vec<_>, _>>()?;
+        let (begin, rate, full) = match numbers[..] {
+            [full] => (usize::MAX, 100, full),
+            [begin, rate, full] if begin < full && (1..=100).contains(&rate) => {
+                (begin, rate, full)
+            }
+            _ => bail!("expected a number, or begin:rate:full"),
+        };
+        if full == 0 {
+            bail!("nobody could log in");
+        }
+        self.startups_begin = begin;
+        self.startups_rate = rate as u8;
+        self.max_unauth_connections_global = full;
+        Ok(())
+    }
+
+    fn parse_penalties(&mut self, values: &[&str]) -> Result<()> {
+        if let [value] = values
+            && !value.contains(':')
+        {
+            self.penalties.enabled = parse_bool(value)?;
+            return Ok(());
+        }
+        for value in values {
+            let (name, time) = value
+                .split_once(':')
+                .with_context(|| format!("{value} is not name:time"))?;
+            let time = parse_duration(time)?;
+            let target = match name.to_ascii_lowercase().as_str() {
+                "authfail" => &mut self.penalties.authentication_failed,
+                "grace-exceeded" => &mut self.penalties.grace_exceeded,
+                "crash" => &mut self.penalties.protocol_error,
+                "max" => &mut self.penalties.max,
+                _ => bail!("unknown penalty {name}"),
+            };
+            *target = time;
+        }
+        self.penalties.enabled = true;
+        // A longer time could not be added to a clock.
+        if self.penalties.max > Duration::from_secs(366 * 24 * 60 * 60) {
+            bail!("max is longer than a year");
+        }
+        Ok(())
+    }
+
+    /// All settings that are in force, in the form of a config file.
+    pub fn describe(&self) -> String {
+        let mut lines = vec![
+            format!("Port {}", self.port),
+            format!("ListenAddress {}", self.listen_address),
+        ];
+        let mut add = |name: &str, value: String| lines.push(format!("{name} {value}"));
+        let yes = |value: bool| if value { "yes" } else { "no" }.to_string();
+        let time = |value: Duration| match value.subsec_millis() {
+            0 => format!("{}s", value.as_secs()),
+            _ => format!("{}ms", value.as_millis()),
+        };
+        for key in &self.host_keys {
+            add("HostKey", key.display().to_string());
+        }
+        #[cfg(unix)]
+        let accounts = self.accounts.as_ref();
+        #[cfg(unix)]
+        if let Some(accounts) = accounts {
+            add("AuthorizedKeysFile", accounts.keys_files.join(" "));
+            add("StrictModes", yes(accounts.strict_modes));
+            if !accounts.allow_users.is_empty() {
+                add("AllowUsers", accounts.allow_users.join(" "));
+            }
+            if let Some(shell) = &accounts.shell {
+                add("Shell", shell.display().to_string());
+            }
+        }
+        #[cfg(not(unix))]
+        let accounts: Option<()> = None;
+        if accounts.is_none() {
+            let file = self.authorized_keys_file.display().to_string();
+            add("AuthorizedKeysFile", file);
+            add("Shell", self.shell.display().to_string());
+        }
+        let mode = match self.exec_mode {
+            ExecMode::ShellLogin => "shell-login",
+            ExecMode::ShellCommand => "shell-command",
+            ExecMode::PowerShell => "powershell",
+            ExecMode::Cmd => "cmd",
+        };
+        add("ExecMode", mode.to_string());
+        add("PermitTTY", yes(self.permit_tty));
+        add("PermitExec", yes(self.permit_exec));
+        add("SftpEnabled", yes(self.sftp_enabled));
+        add("AllowTcpForwarding", yes(self.allow_tcp_forwarding));
+        add("AllowRemoteForwarding", yes(self.allow_remote_forwarding));
+        add("GatewayPorts", yes(self.gateway_ports));
+        let full = self.max_unauth_connections_global;
+        let startups = if self.startups_begin < full {
+            format!("{}:{}:{full}", self.startups_begin, self.startups_rate)
+        } else {
+            full.to_string()
+        };
+        add("MaxStartups", startups);
+        for (name, value) in [
+            ("MaxUnauthConnectionsPerIp", self.max_unauth_connections_per_ip),
+            (
+                "MaxUnauthConnectionsPerSubnet",
+                self.max_unauth_connections_per_subnet,
+            ),
+            (
+                "NewConnectionsPerMinutePerIp",
+                self.new_connections_per_minute_per_ip,
+            ),
+            ("NewConnectionsBurstPerIp", self.new_connections_burst_per_ip),
+            ("MaxAuthTries", self.max_auth_attempts),
+            ("KeepaliveMax", self.keepalive_max),
+            ("ChannelBufferSize", self.channel_buffer_size),
+            ("EventBufferSize", self.event_buffer_size),
+            ("WindowSize", self.window_size as usize),
+            ("MaximumPacketSize", self.maximum_packet_size as usize),
+            ("AuthorizedKeysMaxSize", self.authorized_keys_max_size),
+            ("AuthorizedKeysMaxEntries", self.authorized_keys_max_entries),
+        ] {
+            add(name, value.to_string());
+        }
+        for (name, value) in [
+            ("LoginGraceTime", self.login_grace_time),
+            ("ClientBannerTimeout", self.client_banner_timeout),
+            ("KexStartTimeout", self.kex_start_timeout),
+            ("AuthRejectionTime", self.auth_rejection_time),
+            ("InactivityTimeout", self.inactivity_timeout),
+            ("KeepaliveInterval", self.keepalive_interval),
+            (
+                "AuthorizedKeysReloadInterval",
+                self.authorized_keys_reload_interval,
+            ),
+        ] {
+            add(name, time(value));
+        }
+        let penalties = &self.penalties;
+        let text = if penalties.enabled {
+            format!(
+                "authfail:{} grace-exceeded:{} crash:{} max:{}",
+                time(penalties.authentication_failed),
+                time(penalties.grace_exceeded),
+                time(penalties.protocol_error),
+                time(penalties.max)
+            )
+        } else {
+            "no".to_string()
+        };
+        add("PerSourcePenalties", text);
+        if !penalties.exempt.is_empty() {
+            let networks = penalties.exempt.iter().map(ToString::to_string);
+            add(
+                "PerSourcePenaltyExemptList",
+                networks.collect::<Vec<_>>().join(" "),
+            );
+        }
+        add(
+            "PerSourceNetBlockSize",
+            format!("{}:{}", self.source_prefix_v4, self.source_prefix_v6),
+        );
+        add("ServerVersion", self.server_version.clone());
+        add("NoDelay", yes(self.nodelay));
+        add("LogLevel", self.log_level.to_string());
+        lines.join("\n") + "\n"
     }
 }
 
@@ -721,21 +930,73 @@ mod tests {
         let mut config = AppConfig::defaults().unwrap();
         config
             .apply_text(
-                "MaxUnauthConnectionsGlobal 10\nMaxUnauthConnectionsPerIp 2\nAuthFailureBanThreshold 5\nAuthFailureBanWindow 30s\nAuthorizedKeysReloadInterval 3s\nKexStartTimeout 7s\nExecMode shell-command\n",
+                "MaxUnauthConnectionsGlobal 10\nMaxUnauthConnectionsPerIp 2\nPerSourcePenalties authfail:3s max:30s\nAuthorizedKeysReloadInterval 3s\nKexStartTimeout 7s\nExecMode shell-command\n",
                 Path::new("/tmp"),
             )
             .unwrap();
 
         assert_eq!(config.max_unauth_connections_global, 10);
         assert_eq!(config.max_unauth_connections_per_ip, 2);
-        assert_eq!(config.auth_failure_ban_threshold, 5);
-        assert_eq!(config.auth_failure_ban_window, Duration::from_secs(30));
+        assert_eq!(
+            config.penalties.authentication_failed,
+            Duration::from_secs(3)
+        );
+        assert_eq!(config.penalties.max, Duration::from_secs(30));
         assert_eq!(
             config.authorized_keys_reload_interval,
             Duration::from_secs(3)
         );
         assert_eq!(config.kex_start_timeout, Duration::from_secs(7));
         assert_eq!(config.exec_mode, ExecMode::ShellCommand);
+    }
+
+    #[test]
+    fn the_described_settings_are_the_settings() {
+        let mut config = AppConfig::defaults().unwrap();
+        let text = "HostKey /k1\nHostKey /k2\nMaxStartups 10:30:100\nMaxAuthTries 6\n\
+            PerSourcePenalties authfail:1500ms crash:2m\nServerVersion server\n\
+            PerSourcePenaltyExemptList 10.0.0.0/8,2001:db8::/32 192.0.2.1\n\
+            PerSourceNetBlockSize 24:56\nPermitTTY no\nLoginGraceTime 1m\n";
+        config.apply_text(text, Path::new("/")).unwrap();
+        let described = config.describe();
+        for line in [
+            "HostKey /k2",
+            "MaxStartups 10:30:100",
+            "MaxAuthTries 6",
+            "PerSourcePenalties authfail:1500ms grace-exceeded:10s crash:120s max:3600s",
+            "PerSourcePenaltyExemptList 10.0.0.0/8 2001:db8::/32 192.0.2.1/32",
+            "PerSourceNetBlockSize 24:56",
+            "ServerVersion server",
+            "PermitTTY no",
+        ] {
+            assert!(described.lines().any(|found| found == line), "{line}");
+        }
+        for text in [described.as_str(), &(described.clone() + "PerSourcePenalties no\n")] {
+            let mut again = AppConfig::defaults().unwrap();
+            again.apply_text(text, Path::new("/")).unwrap();
+            assert_eq!(again.describe() == described, text == described);
+        }
+    }
+
+    #[test]
+    fn refuses_unclear_limits() {
+        for bad in [
+            "MaxStartups 0",
+            "MaxStartups 10:30",
+            "MaxStartups 10:0:20",
+            "MaxStartups 20:30:10",
+            "PerSourcePenalties authfail",
+            "PerSourcePenalties noauth:1s",
+            "PerSourcePenalties max:9999999h",
+            "PerSourcePenaltyExemptList 10.0.0.1/8",
+            "PerSourceNetBlockSize 33:64",
+            "ServerVersion OpenSSH-9",
+            "ServerVersion two words",
+        ] {
+            let mut config = AppConfig::defaults().unwrap();
+            let result = config.apply_text(bad, Path::new("/"));
+            assert!(result.is_err(), "{bad}");
+        }
     }
 
     #[test]

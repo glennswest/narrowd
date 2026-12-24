@@ -26,7 +26,7 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::oneshot;
 use tokio::time::{Instant as TokioInstant, Sleep, timeout};
 
-use crate::admission::{AdmissionConfig, AdmissionController, AdmissionGuard};
+use crate::admission::{AdmissionConfig, AdmissionController, AdmissionGuard, PenaltyReason};
 use crate::authorized_keys::{
     AuthorizedKeysReloadEvent, AuthorizedKeysReloadStatus, AuthorizedKeysStore,
 };
@@ -304,6 +304,19 @@ impl AppState {
         }
     }
 
+    /// Every penalty is logged, for an audit.
+    fn penalise(&self, peer: SocketAddr, reason: PenaltyReason) {
+        if let Some(penalty) = self.admission.penalise(peer.ip(), reason) {
+            self.metrics.record_penalty();
+            warn!(
+                "event=penalty source={} reason={reason} seconds={} failures={}",
+                penalty.source,
+                penalty.duration.as_secs_f64(),
+                penalty.failures
+            );
+        }
+    }
+
     fn warn_limited(&self, peer: Option<SocketAddr>, category: &'static str, message: String) {
         let decision = self.log_limiter.check(LogKey {
             peer_ip: peer.map(|peer| peer.ip()),
@@ -323,10 +336,17 @@ impl AppState {
     }
 }
 
+/// What a connection did up to its login.
+#[derive(Default)]
+struct PreauthOutcome {
+    authenticated: Arc<AtomicBool>,
+    authentication_failed: AtomicBool,
+}
+
 struct PreauthContext {
     admission_guard: Option<AdmissionGuard>,
     auth_success_tx: Option<oneshot::Sender<()>>,
-    authenticated: Arc<AtomicBool>,
+    outcome: Arc<PreauthOutcome>,
     metrics: ServerMetrics,
 }
 
@@ -334,20 +354,20 @@ impl PreauthContext {
     fn new(
         admission_guard: AdmissionGuard,
         auth_success_tx: oneshot::Sender<()>,
-        authenticated: Arc<AtomicBool>,
+        outcome: Arc<PreauthOutcome>,
         metrics: ServerMetrics,
     ) -> Self {
         metrics.preauth_connection_opened();
         Self {
             admission_guard: Some(admission_guard),
             auth_success_tx: Some(auth_success_tx),
-            authenticated,
+            outcome,
             metrics,
         }
     }
 
     fn mark_authenticated(&mut self) {
-        self.authenticated.store(true, Ordering::Relaxed);
+        self.outcome.authenticated.store(true, Ordering::Relaxed);
 
         if let Some(guard) = self.admission_guard.take() {
             guard.mark_authenticated();
@@ -592,6 +612,72 @@ async fn serve_connection(
         }
     };
 
+    let outcome = Arc::new(PreauthOutcome::default());
+    let result = AssertUnwindSafe(drive_connection(
+        &state,
+        ssh_config,
+        socket,
+        peer_addr,
+        admission_guard,
+        Arc::clone(&outcome),
+    ))
+    .catch_unwind()
+    .await;
+    // One penalty for a connection, whatever number of keys it tried. A client
+    // that only looks at the port and leaves gets none.
+    if !outcome.authenticated.load(Ordering::Relaxed) {
+        let reason = if outcome.authentication_failed.load(Ordering::Relaxed) {
+            Some(PenaltyReason::AuthenticationFailed)
+        } else {
+            match &result {
+                Ok((_, reason)) => *reason,
+                Err(_) => Some(PenaltyReason::ProtocolError),
+            }
+        };
+        if let Some(reason) = reason {
+            state.penalise(peer_addr, reason);
+        }
+    }
+    match result {
+        Ok((result, _)) => result,
+        Err(panic) => std::panic::resume_unwind(panic),
+    }
+}
+
+/// Count and log how a connection failed before its login.
+fn preauth_failure(
+    state: &AppState,
+    peer_addr: SocketAddr,
+    err: &anyhow::Error,
+) -> Option<PenaltyReason> {
+    if let Some((kind, elapsed_ms)) = preauth_timeout_details(&state.config, err) {
+        state.metrics.record_rejected_connection(kind);
+        state.metrics.record_preauth_timeout();
+        state.warn_limited(
+            Some(peer_addr),
+            kind,
+            format!("event=preauth_timeout peer={peer_addr} kind={kind} elapsed_ms={elapsed_ms}"),
+        );
+        Some(PenaltyReason::GraceExceeded)
+    } else if is_malformed_connection_error(err) {
+        state
+            .metrics
+            .record_rejected_connection("malformed-disconnect");
+        state.metrics.record_malformed_disconnect();
+        Some(PenaltyReason::ProtocolError)
+    } else {
+        None
+    }
+}
+
+async fn drive_connection(
+    state: &Arc<AppState>,
+    ssh_config: Arc<server::Config>,
+    socket: TcpStream,
+    peer_addr: SocketAddr,
+    admission_guard: AdmissionGuard,
+    outcome: Arc<PreauthOutcome>,
+) -> (Result<()>, Option<PenaltyReason>) {
     if ssh_config.nodelay
         && let Err(err) = socket.set_nodelay(true)
     {
@@ -601,14 +687,14 @@ async fn serve_connection(
     let accepted_at = TokioInstant::now();
     let login_deadline = accepted_at + state.config.login_grace_time;
     let (auth_success_tx, mut auth_success_rx) = oneshot::channel();
-    let authenticated = Arc::new(AtomicBool::new(false));
+    let authenticated = Arc::clone(&outcome.authenticated);
     let handler = ClientHandler::new(
-        Arc::clone(&state),
+        Arc::clone(state),
         Some(peer_addr),
         PreauthContext::new(
             admission_guard,
             auth_success_tx,
-            Arc::clone(&authenticated),
+            outcome,
             state.metrics.clone(),
         ),
     );
@@ -627,26 +713,11 @@ async fn serve_connection(
     {
         Ok(Ok(session)) => session,
         Ok(Err(err)) => {
-            if let Some((kind, elapsed_ms)) = preauth_timeout_details(&state.config, &err) {
-                state.metrics.record_rejected_connection(kind);
-                state.metrics.record_preauth_timeout();
-                state.warn_limited(
-                    Some(peer_addr),
-                    kind,
-                    format!(
-                        "event=preauth_timeout peer={peer_addr} kind={} elapsed_ms={}",
-                        kind, elapsed_ms
-                    ),
-                );
-            } else if is_malformed_connection_error(&err) {
-                state
-                    .metrics
-                    .record_rejected_connection("malformed-disconnect");
-                state.metrics.record_malformed_disconnect();
-            } else {
+            let reason = preauth_failure(state, peer_addr, &err);
+            if reason.is_none() {
                 debug!("SSH setup from {peer_addr} failed before authentication: {err:#}");
             }
-            return Ok(());
+            return (Ok(()), reason);
         }
         Err(_) => {
             state.metrics.record_rejected_connection("banner-timeout");
@@ -659,47 +730,29 @@ async fn serve_connection(
                     state.config.client_banner_timeout.as_millis()
                 ),
             );
-            return Ok(());
+            return (Ok(()), Some(PenaltyReason::GraceExceeded));
         }
     };
 
     tokio::pin!(running);
 
     tokio::select! {
-        result = &mut auth_success_rx => {
-            if result.is_ok() {
-                info!(
-                    "authentication completed for {peer_addr} in {:?}",
-                    accepted_at.elapsed()
-                );
-            }
-
-            running.await?;
+        // Without a login the sender is dropped, and only the other arm counts.
+        Ok(()) = &mut auth_success_rx => {
+            info!(
+                "authentication completed for {peer_addr} in {:?}",
+                accepted_at.elapsed()
+            );
+            (running.await, None)
         }
         result = &mut running => {
-            if let Err(ref err) = result {
-                if let Some((kind, elapsed_ms)) = preauth_timeout_details(&state.config, err) {
-                    state.metrics.record_rejected_connection(kind);
-                    state.metrics.record_preauth_timeout();
-                    state.warn_limited(
-                        Some(peer_addr),
-                        kind,
-                        format!(
-                            "event=preauth_timeout peer={peer_addr} kind={} elapsed_ms={}",
-                            kind,
-                            elapsed_ms
-                        ),
-                    );
-                } else if is_malformed_connection_error(err) {
-                    state.metrics.record_rejected_connection("malformed-disconnect");
-                    state.metrics.record_malformed_disconnect();
-                }
-            }
-            result?;
+            let reason = result
+                .as_ref()
+                .err()
+                .and_then(|err| preauth_failure(state, peer_addr, err));
+            (result, reason)
         }
     }
-
-    Ok(())
 }
 
 #[derive(Debug, Eq, Hash, PartialEq)]
@@ -825,23 +878,17 @@ impl ClientHandler {
     }
 
     fn record_auth_failure(&self, category: &'static str, reason: &str) {
-        let peer_ip = self.peer.map(|peer| peer.ip());
-        let Some(ip) = peer_ip else {
-            self.state.metrics.record_auth_failure(None, false);
-            self.state.warn_limited(
-                self.peer,
-                category,
-                auth_rejection_log_message(self.peer, category, reason, None),
-            );
-            return;
-        };
-
-        let banned = self.state.admission.record_auth_failure(ip);
-        self.state.metrics.record_auth_failure(peer_ip, banned);
+        self.preauth
+            .outcome
+            .authentication_failed
+            .store(true, Ordering::Relaxed);
+        self.state
+            .metrics
+            .record_auth_failure(self.peer.map(|peer| peer.ip()));
         self.state.warn_limited(
             self.peer,
             category,
-            auth_rejection_log_message(self.peer, category, reason, Some(banned)),
+            auth_rejection_log_message(self.peer, category, reason),
         );
     }
 }
@@ -850,17 +897,11 @@ fn auth_rejection_log_message(
     peer: Option<SocketAddr>,
     category: &'static str,
     reason: &str,
-    temporary_ban: Option<bool>,
 ) -> String {
-    match temporary_ban {
-        Some(temporary_ban) => format!(
-            "event=auth_rejected peer={} category={category} reason={reason:?} temporary_ban={temporary_ban}",
-            peer_label(peer),
-        ),
-        None => {
-            format!("event=auth_rejected peer=<unknown> category={category} reason={reason:?}")
-        }
-    }
+    format!(
+        "event=auth_rejected peer={} category={category} reason={reason:?}",
+        peer_label(peer),
+    )
 }
 
 impl Drop for ClientHandler {
@@ -1584,6 +1625,10 @@ fn ensure_private_host_key_directory(_path: &std::path::Path) -> Result<()> {
 
 fn build_ssh_config(state: &AppState) -> server::Config {
     server::Config {
+        // The default names the library and its version.
+        server_id: russh::SshId::Standard(
+            format!("SSH-2.0-{}", state.config.server_version).into(),
+        ),
         methods: MethodSet::from(&[MethodKind::PublicKey][..]),
         auth_rejection_time: state.config.auth_rejection_time,
         // Every client asks with "none" first to learn the methods. The answer
@@ -1832,12 +1877,11 @@ mod tests {
             Some(SocketAddr::from(([192, 0, 2, 1], 2222))),
             "auth-reject-username",
             "requested login user is not permitted",
-            Some(true),
         );
 
         assert_eq!(
             message,
-            "event=auth_rejected peer=192.0.2.1:2222 category=auth-reject-username reason=\"requested login user is not permitted\" temporary_ban=true"
+            "event=auth_rejected peer=192.0.2.1:2222 category=auth-reject-username reason=\"requested login user is not permitted\""
         );
         assert!(!message.contains("user="));
         assert!(!message.contains("uli"));

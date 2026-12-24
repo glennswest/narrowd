@@ -36,8 +36,7 @@ Recommended starting parameters for a single human operator, not a large shared 
 - `kex_start_timeout = 5s`
 - `max_auth_attempts = 4`
 - `auth_rejection_delay = 2s`
-- `temporary_ban_threshold = 8` auth failures in `10m`
-- `temporary_ban_duration = 15m`
+- a failed connection refuses its source for `5s`, twice as long each time up to `1h` (`STORM.md`)
 - `authorized_keys_max_size = 256 KiB`
 - `authorized_keys_max_entries = 128`
 - `allowed_user_key_algorithms = [ssh-ed25519, sk-ssh-ed25519@openssh.com]`
