@@ -8,6 +8,7 @@ pub mod executor;
 mod log_limiter;
 pub mod logging;
 mod metrics;
+pub mod rules;
 pub mod sandbox;
 #[cfg(unix)]
 pub mod scp;

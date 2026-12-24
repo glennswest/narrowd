@@ -3,6 +3,7 @@ use std::ffi::OsString;
 use std::io::{Read, Write};
 #[cfg(unix)]
 use std::mem::MaybeUninit;
+use std::net::IpAddr;
 use std::path::PathBuf;
 use std::process::Stdio;
 #[cfg(unix)]
@@ -52,10 +53,11 @@ use tokio::process::{ChildStdin, Command};
 use tokio::sync::{mpsc, oneshot};
 
 #[cfg(unix)]
-use crate::accounts::UsedSessions;
+use crate::accounts::{Approved, UsedSessions};
 #[cfg(unix)]
 pub use crate::accounts::{AccountPolicy, DEFAULT_KEYS_FILES, LoginProof, become_user};
 use crate::config::ExecMode;
+use crate::rules::Limits;
 use crate::sftp::LocalSftp;
 
 /// On Unix the executor runs in a separate process and communicates via a Unix
@@ -157,9 +159,30 @@ struct ExecutorHello {
     exec_mode: ExecMode,
     /// Start an interactive shell as a login shell.
     login_shell: bool,
+    limits: Limits,
+    /// Always set for the login's processes, whatever a request says.
+    #[serde(default)]
+    env: BTreeMap<String, String>,
 }
 
 impl ExecutorHello {
+    /// Refuse a process that this login may not start, and keep its limits.
+    fn admit(&self, request: &mut ProcessRequest) -> Result<()> {
+        // The process that asks reads the network. With another variable, such as
+        // one of the dynamic linker, a forced command would be no limit.
+        if self.limits.command.is_some() {
+            request
+                .env
+                .retain(|name, _| is_env_allowed(name) || is_env_of_connection(name));
+        }
+        request.env.extend(self.env.clone());
+        self.limits.apply(
+            request.pty.is_some(),
+            &mut request.command,
+            &mut request.env,
+        )
+    }
+
     /// `-l` is an error for some other programs that are used as a shell.
     fn starts_login_shell(&self) -> bool {
         self.login_shell
@@ -168,6 +191,15 @@ impl ExecutorHello {
                 Some("ash" | "bash" | "brush" | "dash" | "fish" | "ksh" | "sh" | "zsh")
             )
     }
+}
+
+/// What a client may set.
+pub(crate) fn is_env_allowed(name: &str) -> bool {
+    matches!(name, "TERM" | "COLORTERM" | "LANG" | "TZ") || name.starts_with("LC_")
+}
+
+fn is_env_of_connection(name: &str) -> bool {
+    matches!(name, "SSH_CONNECTION" | "SSH_CLIENT")
 }
 
 /// What a remote forward listens on. `localhost` is every loopback address and an
@@ -238,11 +270,13 @@ enum ExecutorRequest {
     CheckKey {
         request_id: u64,
         user: String,
+        peer: IpAddr,
         key: Vec<u8>,
     },
     OpenLogin {
         request_id: u64,
         user: String,
+        peer: IpAddr,
         proof: LoginProof,
     },
     StartProcess {
@@ -297,6 +331,7 @@ enum ResponseDetail {
     Login {
         home_dir: PathBuf,
         shell: PathBuf,
+        limits: Limits,
     },
 }
 
@@ -306,6 +341,7 @@ pub struct OpenedLogin {
     pub executor: ExecutorClient,
     pub home_dir: PathBuf,
     pub shell: PathBuf,
+    pub limits: Limits,
 }
 
 #[cfg(unix)]
@@ -394,18 +430,20 @@ pub async fn run_from_control_stdin() -> Result<()> {
             ExecutorRequest::CheckKey {
                 request_id,
                 user,
+                peer,
                 key,
             } => {
                 let result = state
                     .accounts()
-                    .and_then(|policy| policy.check_key(&user, &key));
+                    .and_then(|policy| policy.check_key(&user, peer, &key));
                 state.send_request_result(request_id, result.map(|_| ResponseDetail::Empty))?;
             }
             ExecutorRequest::OpenLogin {
                 request_id,
                 user,
+                peer,
                 proof,
-            } => match state.open_login(&user, &proof) {
+            } => match state.open_login(&user, peer, &proof) {
                 Ok((detail, control)) => state.send_response(
                     &ExecutorResponse::RequestOk { request_id, detail },
                     Some(control),
@@ -488,6 +526,7 @@ impl ExecutorClient {
         shell: PathBuf,
         exec_mode: ExecMode,
         home_dir: PathBuf,
+        limits: Limits,
         program_override: Option<OsString>,
     ) -> Result<Self> {
         let (parent_fd, child_fd) = socketpair(
@@ -526,6 +565,8 @@ impl ExecutorClient {
                 shell,
                 exec_mode,
                 login_shell: false,
+                limits,
+                env: BTreeMap::new(),
             }),
             None,
         )?;
@@ -599,7 +640,12 @@ impl ExecutorClient {
     }
 
     /// The reason of a refusal, for the log.
-    pub async fn check_key(&self, user: &str, key: Vec<u8>) -> Result<Option<String>> {
+    pub async fn check_key(
+        &self,
+        user: &str,
+        peer: IpAddr,
+        key: Vec<u8>,
+    ) -> Result<Option<String>> {
         // Both come from a client that has not logged in. No real one is as long.
         if user.len() > 256 || key.len() > 8192 {
             return Ok(Some("user name or key too long".to_string()));
@@ -608,6 +654,7 @@ impl ExecutorClient {
         let request = ExecutorRequest::CheckKey {
             request_id,
             user: user.to_string(),
+            peer,
             key,
         };
         match self.inner.request(request, None).await? {
@@ -619,18 +666,29 @@ impl ExecutorClient {
         }
     }
 
-    pub async fn open_login(&self, user: &str, proof: LoginProof) -> Result<OpenedLogin> {
+    pub async fn open_login(
+        &self,
+        user: &str,
+        peer: IpAddr,
+        proof: LoginProof,
+    ) -> Result<OpenedLogin> {
         let request_id = self.inner.next_request_id();
         let request = ExecutorRequest::OpenLogin {
             request_id,
             user: user.to_string(),
+            peer,
             proof,
         };
         let packet = self.inner.request_packet(request, None).await?;
         match (packet.message, packet.attached_fd) {
             (
                 ExecutorResponse::RequestOk {
-                    detail: ResponseDetail::Login { home_dir, shell },
+                    detail:
+                        ResponseDetail::Login {
+                            home_dir,
+                            shell,
+                            limits,
+                        },
                     ..
                 },
                 Some(control),
@@ -638,6 +696,7 @@ impl ExecutorClient {
                 executor: Self::adopt(control).await?,
                 home_dir,
                 shell,
+                limits,
             }),
             (ExecutorResponse::RequestErr { message, .. }, _) => {
                 Err(anyhow!("no executor for the login: {message}"))
@@ -1008,13 +1067,22 @@ impl ExecutorState {
     }
 
     /// Start an executor that becomes the user before it does anything else.
-    fn open_login(&mut self, user: &str, proof: &LoginProof) -> Result<(ResponseDetail, OwnedFd)> {
+    fn open_login(
+        &mut self,
+        user: &str,
+        peer: IpAddr,
+        proof: &LoginProof,
+    ) -> Result<(ResponseDetail, OwnedFd)> {
         let mut used = std::mem::take(&mut self.used_sessions);
         let checked = self
             .accounts()
-            .and_then(|policy| policy.check_login(user, proof, &mut used));
+            .and_then(|policy| policy.check_login(user, peer, proof, &mut used));
         self.used_sessions = used;
-        let account = checked?;
+        let Approved {
+            account,
+            limits,
+            chroot,
+        } = checked?;
         let exec_mode = self
             .hello
             .as_ref()
@@ -1048,10 +1116,15 @@ impl ExecutorState {
         } else {
             executor_program(None)?.into()
         };
-        let mut child = Command::new(program)
+        let mut command = Command::new(program);
+        command
             .arg("--internal-executor")
             .arg("--internal-user")
-            .arg(&account.name)
+            .arg(&account.name);
+        if let Some(chroot) = &chroot {
+            command.arg("--internal-chroot").arg(chroot);
+        }
+        let mut child = command
             .env_clear()
             .env("PATH", format!("{search}{own}"))
             .current_dir("/")
@@ -1061,7 +1134,11 @@ impl ExecutorState {
         tokio::spawn(async move {
             let _ = child.wait().await;
         });
-        let home_dir = if account.home.is_dir() {
+        let seen = match &chroot {
+            Some(chroot) => chroot.join(account.home.strip_prefix("/").unwrap_or(&account.home)),
+            None => account.home.clone(),
+        };
+        let home_dir = if seen.is_dir() {
             account.home.clone()
         } else {
             PathBuf::from("/")
@@ -1071,12 +1148,22 @@ impl ExecutorState {
             shell: account.shell.clone(),
             exec_mode,
             login_shell: true,
+            limits: limits.clone(),
+            env: [
+                ("HOME", account.home.display().to_string()),
+                ("USER", account.name.clone()),
+                ("LOGNAME", account.name.clone()),
+                ("SHELL", account.shell.display().to_string()),
+            ]
+            .map(|(name, value)| (name.to_string(), value))
+            .into(),
         });
         let mut writer = ControlWriter { fd: control };
         writer.send(&hello, None)?;
         let detail = ResponseDetail::Login {
             home_dir: account.home,
             shell: account.shell,
+            limits,
         };
         Ok((detail, writer.fd))
     }
@@ -1106,10 +1193,11 @@ impl ExecutorState {
 
     async fn start_process(
         &self,
-        request: ProcessRequest,
+        mut request: ProcessRequest,
         attached_fd: Option<OwnedFd>,
     ) -> Result<()> {
         let hello = self.hello()?.clone();
+        hello.admit(&mut request)?;
         let Some(service_fd) = attached_fd else {
             anyhow::bail!("missing Unix service stream for process request");
         };
@@ -1124,6 +1212,7 @@ impl ExecutorState {
 
     async fn start_sftp(&self, attached_fd: Option<OwnedFd>) -> Result<()> {
         let hello = self.hello()?.clone();
+        hello.limits.check_sftp()?;
         let Some(service_fd) = attached_fd else {
             anyhow::bail!("missing Unix service stream for SFTP request");
         };
@@ -1141,7 +1230,7 @@ impl ExecutorState {
         port: u16,
         attached_fd: Option<OwnedFd>,
     ) -> Result<()> {
-        self.hello()?;
+        self.hello()?.limits.check_open(&host, port)?;
         let Some(service_fd) = attached_fd else {
             anyhow::bail!("missing Unix service stream for direct-tcpip request");
         };
@@ -1163,8 +1252,11 @@ impl ExecutorState {
         bind_address: String,
         bind_port: u16,
     ) -> Result<u16> {
-        self.hello()?;
-        let listener = ForwardListener::bind(&bind_address, bind_port)
+        let bind_address = self
+            .hello()?
+            .limits
+            .listen_address(&bind_address, bind_port)?;
+        let listener = ForwardListener::bind(bind_address, bind_port)
             .await
             .with_context(|| format!("failed to bind remote forward {bind_address}:{bind_port}"))?;
         let bound_port = listener
@@ -1406,6 +1498,7 @@ impl ExecutorClient {
         shell: PathBuf,
         exec_mode: ExecMode,
         home_dir: PathBuf,
+        limits: Limits,
         _program_override: Option<OsString>,
     ) -> Result<Self> {
         Ok(Self {
@@ -1415,6 +1508,8 @@ impl ExecutorClient {
                     home_dir,
                     exec_mode,
                     login_shell: false,
+                    limits,
+                    env: BTreeMap::new(),
                 },
                 next_forward_token: AtomicU64::new(1),
                 remote_forward_regs: Mutex::new(HashMap::new()),
@@ -1432,6 +1527,8 @@ impl ExecutorClient {
                     shell: PathBuf::from("cmd.exe"),
                     exec_mode: ExecMode::Cmd,
                     login_shell: false,
+                    limits: Limits::default(),
+                    env: BTreeMap::new(),
                 },
                 next_forward_token: AtomicU64::new(1),
                 remote_forward_regs: Mutex::new(HashMap::new()),
@@ -1440,9 +1537,10 @@ impl ExecutorClient {
         })
     }
 
-    pub async fn start_process(&self, request: ProcessRequest) -> Result<ServiceStream> {
+    pub async fn start_process(&self, mut request: ProcessRequest) -> Result<ServiceStream> {
         let (parent, child) = tokio::io::duplex(MAX_SESSION_MESSAGE_SIZE);
         let hello = self.inner.hello.clone();
+        hello.admit(&mut request)?;
         tokio::spawn(async move {
             let result = if request.pty.is_some() {
                 start_pty_process_service(hello, request, child).await
@@ -1457,6 +1555,7 @@ impl ExecutorClient {
     }
 
     pub async fn start_sftp(&self) -> Result<ServiceStream> {
+        self.inner.hello.limits.check_sftp()?;
         let (parent, child) = tokio::io::duplex(MAX_SESSION_MESSAGE_SIZE);
         let home_dir = self.inner.hello.home_dir.clone();
         tokio::spawn(async move {
@@ -1467,6 +1566,7 @@ impl ExecutorClient {
     }
 
     pub async fn connect_tcp(&self, host: String, port: u16) -> Result<ServiceStream> {
+        self.inner.hello.limits.check_open(&host, port)?;
         let target = TcpStream::connect((host.as_str(), port))
             .await
             .with_context(|| format!("failed to connect to {host}:{port}"))?;
@@ -1490,7 +1590,12 @@ impl ExecutorClient {
             .inner
             .next_forward_token
             .fetch_add(1, Ordering::Relaxed);
-        let listener = ForwardListener::bind(&bind_address, bind_port)
+        let bind_address = self
+            .inner
+            .hello
+            .limits
+            .listen_address(&bind_address, bind_port)?;
+        let listener = ForwardListener::bind(bind_address, bind_port)
             .await
             .with_context(|| format!("failed to bind remote forward {bind_address}:{bind_port}"))?;
         let bound_port = listener
@@ -1611,6 +1716,10 @@ where
         builder.cwd(&cwd);
         for (key, value) in env {
             builder.env(key, value);
+        }
+        #[cfg(unix)]
+        if let Some(path) = pair.master.tty_name() {
+            builder.env("SSH_TTY", path);
         }
         if let Some(command) = command {
             builder.arg(hello.exec_mode.command_flag());
@@ -2388,6 +2497,7 @@ impl From<SerializablePtySize> for PtySize {
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
+    use crate::rules::{KeyOptions, Rules};
 
     #[cfg(unix)]
     use std::fs::File;
@@ -2402,6 +2512,8 @@ mod tests {
                 shell: PathBuf::from("/bin/sh"),
                 exec_mode: ExecMode::ShellCommand,
                 login_shell: false,
+                limits: Limits::default(),
+                env: BTreeMap::new(),
             },
             ProcessRequest {
                 pty,
@@ -2546,6 +2658,8 @@ mod tests {
                 shell: PathBuf::from("/bin/bash"),
                 exec_mode: ExecMode::ShellLogin,
                 login_shell: false,
+                limits: Limits::default(),
+                env: BTreeMap::new(),
             }),
             "failed to encode executor control message",
         )
@@ -2599,6 +2713,8 @@ mod tests {
                 shell: PathBuf::from("/bin/bash"),
                 exec_mode: ExecMode::ShellLogin,
                 login_shell: false,
+                limits: Limits::default(),
+                env: BTreeMap::new(),
             }),
             "failed to encode executor control message",
         )
@@ -2662,6 +2778,8 @@ mod windows_tests {
             shell: windows_whoami_path(),
             exec_mode: ExecMode::ShellCommand,
             login_shell: false,
+            limits: Limits::default(),
+            env: BTreeMap::new(),
         };
         let request = ProcessRequest {
             pty: Some(SerializablePtyRequest {
@@ -2729,15 +2847,36 @@ mod windows_tests {
         );
     }
 
+    #[test]
+    fn a_forced_command_keeps_the_variables_of_the_helper() {
+        let (mut hello, request) = shell_process("mine", None);
+        hello.env = BTreeMap::from([("HOME".to_string(), "/home/a".to_string())]);
+        let env = ["HOME", "LD_PRELOAD", "LC_ALL", "SSH_CLIENT"]
+            .map(|name| (name.to_string(), "theirs".to_string()));
+        let names = |hello: &ExecutorHello| {
+            let mut request = request.clone();
+            request.env = env.clone().into();
+            hello.admit(&mut request).unwrap();
+            assert_eq!(request.env["HOME"], "/home/a");
+            request.env.into_keys().collect::<Vec<_>>().join(" ")
+        };
+        assert_eq!(names(&hello), "HOME LC_ALL LD_PRELOAD SSH_CLIENT");
+        let mut rules = Rules::default();
+        rules.set("ForceCommand", "ls", &["ls"]).unwrap();
+        hello.limits = rules.limits(&Limits::default(), KeyOptions::default());
+        assert_eq!(names(&hello), "HOME LC_ALL SSH_CLIENT SSH_ORIGINAL_COMMAND");
+    }
+
     #[tokio::test]
     async fn long_names_and_keys_do_not_reach_the_executor() {
         // This client has no executor, so a request that is sent fails.
         let client = ExecutorClient::inert_for_tests().unwrap();
+        let peer = IpAddr::from([127, 0, 0, 1]);
         for (user, key) in [("a".repeat(100_000), 32), ("admin".to_string(), 100_000)] {
-            let refused = client.check_key(&user, vec![0; key]).await.unwrap();
+            let refused = client.check_key(&user, peer, vec![0; key]).await.unwrap();
             assert!(refused.unwrap().contains("too long"));
         }
-        assert!(client.check_key("admin", vec![0; 32]).await.is_err());
+        assert!(client.check_key("admin", peer, vec![0; 32]).await.is_err());
 
         let (sender, _receiver) = socketpair(
             AddressFamily::Unix,
@@ -2769,8 +2908,12 @@ mod windows_tests {
             remote_forwards: HashMap::new(),
         };
         let policy = |file: &str| AccountPolicy {
-            keys_files: vec![file.to_string()],
-            allow_users: Vec::new(),
+            rules: Rules {
+                keys_files: Some(vec![file.to_string()]),
+                ..Rules::default()
+            },
+            blocks: Vec::new(),
+            limits: Limits::default(),
             strict_modes: true,
             max_size: 1,
             max_entries: 1,
@@ -2778,7 +2921,8 @@ mod windows_tests {
         };
         state.manage_accounts(policy("mine")).unwrap();
         assert!(state.manage_accounts(policy("/tmp/theirs")).is_err());
-        assert_eq!(state.accounts().unwrap().keys_files, ["mine"]);
+        assert_eq!(state.accounts().unwrap().rules.keys_files,
+            Some(vec!["mine".to_string()]));
     }
 
     #[tokio::test]
@@ -2818,6 +2962,8 @@ mod windows_tests {
             shell: windows_powershell_path(),
             exec_mode: ExecMode::PowerShell,
             login_shell: false,
+            limits: Limits::default(),
+            env: BTreeMap::new(),
         };
         let request = ProcessRequest {
             pty: None,

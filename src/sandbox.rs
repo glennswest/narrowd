@@ -246,6 +246,8 @@ mod linux {
             libc::SYS_fcntl,
             libc::SYS_futex,
             libc::SYS_getrandom,
+            // The daemon's own address, for SSH_CONNECTION.
+            libc::SYS_getsockname,
             libc::SYS_getsockopt,
             libc::SYS_ioctl,
             libc::SYS_lseek,

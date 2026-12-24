@@ -33,10 +33,11 @@ use crate::authorized_keys::{
 use crate::config::AppConfig;
 use crate::executor::{
     self, ExecutorClient, ProcessInput, ProcessOutput, ProcessRequest, SerializablePtyRequest,
-    SerializablePtySize, ServiceStream,
+    SerializablePtySize, ServiceStream, is_env_allowed,
 };
 use crate::log_limiter::{LogDecision, LogKey, LogLimiter};
 use crate::metrics::ServerMetrics;
+use crate::rules::{INTERNAL_SFTP, Limits};
 use crate::sandbox;
 
 pub async fn run(config: AppConfig) -> Result<()> {
@@ -137,6 +138,8 @@ struct Login {
     username: String,
     home_dir: PathBuf,
     shell: PathBuf,
+    /// The executor keeps to them. They are here for an earlier answer.
+    limits: Limits,
     executor: ExecutorClient,
 }
 
@@ -217,17 +220,21 @@ impl AppState {
             config.shell.clone(),
             config.exec_mode,
             home_dir.clone(),
+            config.limits(),
             executor_program,
         )?;
         #[cfg(unix)]
         if let Some(accounts) = &accounts {
-            executor.manage_accounts(accounts.clone())?;
+            let mut accounts = accounts.clone();
+            accounts.limits = config.limits();
+            executor.manage_accounts(accounts)?;
         }
         let own_login = accounts.is_none().then(|| {
             Arc::new(Login {
                 username: daemon_username,
                 home_dir,
                 shell: config.shell.clone(),
+                limits: config.limits(),
                 executor: executor.clone(),
             })
         });
@@ -691,6 +698,7 @@ async fn drive_connection(
     let handler = ClientHandler::new(
         Arc::clone(state),
         Some(peer_addr),
+        socket.local_addr().ok(),
         PreauthContext::new(
             admission_guard,
             auth_success_tx,
@@ -787,13 +795,20 @@ struct ClientHandler {
     #[cfg(unix)]
     proof: Option<crate::executor::LoginProof>,
     peer: Option<SocketAddr>,
+    /// The daemon's end of the connection.
+    local: Option<SocketAddr>,
     preauth: PreauthContext,
     pending_channels: HashMap<ChannelId, PendingChannel>,
     remote_forwards: HashMap<ForwardKey, RemoteForwardHandle>,
 }
 
 impl ClientHandler {
-    fn new(state: Arc<AppState>, peer: Option<SocketAddr>, preauth: PreauthContext) -> Self {
+    fn new(
+        state: Arc<AppState>,
+        peer: Option<SocketAddr>,
+        local: Option<SocketAddr>,
+        preauth: PreauthContext,
+    ) -> Self {
         Self {
             login: state.own_login.clone(),
             accepted_user: None,
@@ -801,6 +816,7 @@ impl ClientHandler {
             proof: None,
             state,
             peer,
+            local,
             preauth,
             pending_channels: HashMap::new(),
             remote_forwards: HashMap::new(),
@@ -838,7 +854,8 @@ impl ClientHandler {
         #[cfg(unix)]
         if self.state.manages_accounts() {
             let key = public_key.to_bytes().context("unusable public key")?;
-            if let Some(reason) = self.state.executor.check_key(user, key).await? {
+            let peer = self.peer.context("a client without an address")?.ip();
+            if let Some(reason) = self.state.executor.check_key(user, peer, key).await? {
                 self.record_auth_failure(
                     "auth-reject-account",
                     &format!(
@@ -980,11 +997,17 @@ impl server::Handler for ClientHandler {
                 .take()
                 .context("a login without a verified user")?;
             let proof = self.proof.take().context("a login without a signature")?;
-            let opened = self.state.executor.open_login(&username, proof).await?;
+            let peer = self.peer.context("a client without an address")?.ip();
+            let opened = self
+                .state
+                .executor
+                .open_login(&username, peer, proof)
+                .await?;
             self.login = Some(Arc::new(Login {
                 username,
                 home_dir: opened.home_dir,
                 shell: opened.shell,
+                limits: opened.limits,
                 executor: opened.executor,
             }));
         }
@@ -1009,7 +1032,7 @@ impl server::Handler for ClientHandler {
             PendingChannel {
                 channel,
                 pty: None,
-                env: BTreeMap::new(),
+                env: connection_env(self.peer, self.local),
             },
         );
         reply.accept().await;
@@ -1026,14 +1049,6 @@ impl server::Handler for ClientHandler {
         reply: server::ChannelOpenHandle,
         _session: &mut Session,
     ) -> Result<(), Self::Error> {
-        if !self.state.config.allow_tcp_forwarding {
-            warn!("direct-tcpip denied by config");
-            reply
-                .reject(russh::ChannelOpenFailure::AdministrativelyProhibited)
-                .await;
-            return Ok(());
-        }
-
         let Some(port) = u16::try_from(port_to_connect).ok() else {
             warn!("direct-tcpip denied due to invalid target port {port_to_connect}");
             reply
@@ -1042,8 +1057,16 @@ impl server::Handler for ClientHandler {
             return Ok(());
         };
 
-        match self
-            .login()?
+        let login = self.login()?;
+        if let Err(err) = login.limits.check_open(host_to_connect, port) {
+            warn!("direct-tcpip denied: {err:#}");
+            reply
+                .reject(russh::ChannelOpenFailure::AdministrativelyProhibited)
+                .await;
+            return Ok(());
+        }
+
+        match login
             .executor
             .connect_tcp(host_to_connect.to_string(), port)
             .await
@@ -1107,7 +1130,7 @@ impl server::Handler for ClientHandler {
         modes: &[(russh::Pty, u32)],
         session: &mut Session,
     ) -> Result<(), Self::Error> {
-        if !self.state.config.permit_tty {
+        if !self.login()?.limits.tty {
             session.channel_failure(channel)?;
             return Ok(());
         }
@@ -1153,7 +1176,7 @@ impl server::Handler for ClientHandler {
         data: &[u8],
         session: &mut Session,
     ) -> Result<(), Self::Error> {
-        if !self.state.config.permit_exec {
+        if !self.login()?.limits.allows_exec() {
             session.channel_failure(channel)?;
             return Ok(());
         }
@@ -1178,13 +1201,13 @@ impl server::Handler for ClientHandler {
         name: &str,
         session: &mut Session,
     ) -> Result<(), Self::Error> {
-        if name != "sftp" || !self.state.config.sftp_enabled {
+        if name != "sftp" || !self.login()?.limits.sftp {
             session.channel_failure(channel)?;
             return Ok(());
         }
 
         let pending = self.take_channel(channel)?;
-        match launch_sftp(self.login()?, pending).await {
+        match launch_subsystem(self.login()?, pending).await {
             Ok(()) => {
                 session.channel_success(channel)?;
             }
@@ -1211,19 +1234,15 @@ impl server::Handler for ClientHandler {
         port: &mut u32,
         session: &mut Session,
     ) -> Result<bool, Self::Error> {
-        if !self.state.config.allow_remote_forwarding {
-            warn!("tcpip-forward denied by config");
-            return Ok(false);
-        }
-
-        let bind_host = if self.state.config.gateway_ports {
-            address
-        } else {
-            // Whatever the client asked for, as OpenSSH does.
-            "localhost"
-        };
-
         let requested_port = u16::try_from(*port).context("invalid tcpip-forward port")?;
+        let login = self.login()?;
+        let bind_host = match login.limits.listen_address(address, requested_port) {
+            Ok(bind_host) => bind_host,
+            Err(err) => {
+                warn!("tcpip-forward denied: {err:#}");
+                return Ok(false);
+            }
+        };
         // The client finds its forward by the address it sent.
         let connected_address = address.to_string();
         let key = ForwardKey {
@@ -1239,13 +1258,13 @@ impl server::Handler for ClientHandler {
             return Ok(false);
         }
 
-        match self
-            .login()?
+        // The executor picks the address to listen on by the same limits.
+        match login
             .executor
             .start_remote_forward(
                 session.handle(),
                 connected_address.clone(),
-                bind_host.to_string(),
+                address.to_string(),
                 requested_port,
             )
             .await
@@ -1302,11 +1321,25 @@ impl server::Handler for ClientHandler {
 }
 
 async fn launch_shell(login: Arc<Login>, pending: PendingChannel) -> Result<()> {
+    if login.limits.only_sftp() {
+        return launch_sftp(login, pending).await;
+    }
     launch_process(login, pending, None).await
 }
 
 async fn launch_exec(login: Arc<Login>, pending: PendingChannel, command: String) -> Result<()> {
+    if login.limits.only_sftp() {
+        return launch_sftp(login, pending).await;
+    }
     launch_process(login, pending, Some(command)).await
+}
+
+async fn launch_subsystem(login: Arc<Login>, pending: PendingChannel) -> Result<()> {
+    if login.limits.command.is_some() && !login.limits.only_sftp() {
+        // The executor puts the forced command in the place of this one.
+        return launch_process(login, pending, Some(INTERNAL_SFTP.to_string())).await;
+    }
+    launch_sftp(login, pending).await
 }
 
 async fn launch_sftp(login: Arc<Login>, pending: PendingChannel) -> Result<()> {
@@ -1675,9 +1708,7 @@ fn build_child_env(
     let mut env = BTreeMap::new();
 
     for (key, value) in requested_env {
-        if is_env_allowed(key) {
-            env.insert(key.clone(), value.clone());
-        }
+        env.insert(key.clone(), value.clone());
     }
 
     env.entry("HOME".to_string())
@@ -1788,12 +1819,24 @@ fn public_exposure_preferred() -> russh::Preferred {
     }
 }
 
-fn is_env_allowed(name: &str) -> bool {
-    name == "TERM"
-        || name == "COLORTERM"
-        || name == "LANG"
-        || name == "TZ"
-        || name.starts_with("LC_")
+/// OpenSSH's variables that name both ends of the connection.
+fn connection_env(peer: Option<SocketAddr>, local: Option<SocketAddr>) -> BTreeMap<String, String> {
+    let (Some(peer), Some(local)) = (peer, local) else {
+        return BTreeMap::new();
+    };
+    let ip = |address: SocketAddr| address.ip().to_canonical();
+    let (from, to) = (ip(peer), ip(local));
+    let (from_port, to_port) = (peer.port(), local.port());
+    BTreeMap::from([
+        (
+            "SSH_CLIENT".to_string(),
+            format!("{from} {from_port} {to_port}"),
+        ),
+        (
+            "SSH_CONNECTION".to_string(),
+            format!("{from} {from_port} {to} {to_port}"),
+        ),
+    ])
 }
 
 fn peer_label(peer: Option<std::net::SocketAddr>) -> String {
@@ -1882,6 +1925,15 @@ mod tests {
     use std::os::unix::fs::PermissionsExt;
     #[cfg(unix)]
     use tempfile::TempDir;
+
+    #[test]
+    fn names_both_ends_of_the_connection() {
+        let ends = ["[::ffff:192.0.2.1]:50000", "192.0.2.2:22"].map(|end| end.parse().ok());
+        let env = connection_env(ends[0], ends[1]);
+        assert_eq!(env["SSH_CLIENT"], "192.0.2.1 50000 22");
+        assert_eq!(env["SSH_CONNECTION"], "192.0.2.1 50000 192.0.2.2 22");
+        assert!(connection_env(ends[0], None).is_empty());
+    }
 
     #[test]
     fn rejects_non_matching_login_usernames() {

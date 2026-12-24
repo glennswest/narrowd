@@ -30,10 +30,18 @@ A daemon that runs as root lets each user of `/etc/passwd` log in, as OpenSSH do
 | Setting | Default for root | Difference from OpenSSH |
 |---|---|---|
 | `HostKey` | `/etc/ssh/ssh_host_{ed25519,ecdsa,rsa}_key`, those that exist | An RSA key is not used. If there is no key, an Ed25519 key is made |
-| `AuthorizedKeysFile` | `.ssh/authorized_keys .ssh/authorized_keys2` | A line with options in front of the key is not used. `%h`, `%u` and `%%` are known |
+| `AuthorizedKeysFile` | `.ssh/authorized_keys .ssh/authorized_keys2` | `%h`, `%u` and `%%` are known. The options in front of a key are described below |
 | `StrictModes` | `yes` | |
-| `AllowUsers` | everybody | Names only; a pattern is an error |
+| `AllowUsers`, `DenyUsers`, `AllowGroups`, `DenyGroups` | everybody | `*`, `?` and `user@address`; no `!`, and no names of hosts |
+| `PermitRootLogin` | `prohibit-password` | `yes` is the same, as there are no passwords |
+| `ForceCommand` | `none` | `internal-sftp` takes no options |
+| `ChrootDirectory` | `none` | |
+| `PermitOpen`, `PermitListen` | `any` | |
+| `AllowTcpForwarding` | `yes` | `AllowRemoteForwarding` after it sets that direction alone |
+| `Match` | | `all`, `User`, `Group` and `Address`. An earlier block counts before a later one; outside of blocks, a later line replaces an earlier one |
 | `Shell` | the user's own | |
+
+Options in front of a key are kept as OpenSSH does: `command`, `from`, `expiry-time`, `restrict`, `pty`, `port-forwarding`, `permitopen`, `permitlisten`, and those with `no-`. Those about agents, X11, `environment`, `tunnel` and `user-rc` change nothing, because the daemon does none of that. A line with any other option approves nothing, as it may be a limit. `from` takes addresses, networks and address patterns; names of hosts are not looked up. A time without `Z` is in UTC and not in local time.
 
 A user with an expired account, or whose shell is `nologin` or `false`, is refused, and while `/etc/nologin` exists only root can log in. A locked password does not matter. The reason for a refusal is logged and never sent. PAM is not used, so its limits, its session setup and accounts from outside `/etc/passwd` do not exist here.
 
@@ -44,6 +52,8 @@ Three kinds of process do this (`src/accounts.rs`, `src/executor.rs`):
 3. One helper for each login. It becomes the user before it does anything else, runs the user's programs, SFTP and forwarding, and ends with the connection.
 
 The helper trusts the first process with nothing, because that one reads what strangers send. For a login it wants what the client signed, and verifies the signature, the user name in it and the key again. A signature opens one login: the helper remembers the last 65536 sessions. It takes its settings once, at the start.
+
+The helper also works out what a login may do (`src/rules.rs`), from the settings and from the options of the key, and the login's own helper keeps to it. So a forced command, a refused terminal or a refused forward holds against the first process too. **What it takes from that process is the client's address**, for `from`, `Match Address` and `user@address`: they do not hold against someone who has taken that process over.
 
 **Known limit:** one process serves all connections, where OpenSSH has one for each. Someone who takes it over cannot log in as a user who is not there, but controls the connections of everybody who is, and of everybody who logs in after that. That process also holds the host keys.
 
