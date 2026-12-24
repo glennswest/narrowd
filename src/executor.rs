@@ -987,6 +987,12 @@ impl ExecutorState {
         } else {
             "/usr/local/bin:/usr/bin:/bin:/usr/local/sbin:/usr/sbin:/sbin"
         };
+        // Our `scp` for the old protocol, for a system that has no other.
+        let own = std::env::current_exe()
+            .ok()
+            .and_then(|program| Some(program.parent()?.join("bin")))
+            .filter(|own| own.is_absolute() && own.join("scp").exists())
+            .map_or_else(String::new, |own| format!(":{}", own.display()));
         // The running program, even when an upgrade has replaced its file: a newer
         // one may speak another control protocol.
         let running = PathBuf::from("/proc/self/exe");
@@ -1000,7 +1006,7 @@ impl ExecutorState {
             .arg("--internal-user")
             .arg(&account.name)
             .env_clear()
-            .env("PATH", search)
+            .env("PATH", format!("{search}{own}"))
             .current_dir("/")
             .stdin(Stdio::from(child_fd))
             .spawn()

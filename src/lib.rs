@@ -9,6 +9,8 @@ mod log_limiter;
 pub mod logging;
 mod metrics;
 pub mod sandbox;
+#[cfg(unix)]
+pub mod scp;
 
 pub mod config;
 pub mod sftp;

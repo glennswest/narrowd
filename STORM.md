@@ -47,6 +47,10 @@ The helper trusts the first process with nothing, because that one reads what st
 
 **Known limit:** one process serves all connections, where OpenSSH has one for each. Someone who takes it over cannot log in as a user who is not there, but controls the connections of everybody who is, and of everybody who logs in after that. That process also holds the host keys.
 
+## The old scp protocol
+
+`scp -O`, and `scp` before OpenSSH 9, start `scp` on the server. The daemon's program does that work when it is started under the name `scp` (`src/scp.rs`). If there is a link `bin/scp` next to the program, a login gets that directory at the end of its `PATH`, so an installed `scp` is used before it. It is only the server's side (`-t`, `-f`) and copies nothing by itself. It runs as the user, like any other command.
+
 ## Clients that do not log in
 
 A connection that ends without a login makes the daemon refuse its source for a while, before any key exchange. This replaces upstream's ban after eight failures.

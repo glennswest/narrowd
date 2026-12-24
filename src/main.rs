@@ -71,6 +71,11 @@ struct Cli {
 }
 
 fn main() -> Result<()> {
+    #[cfg(unix)]
+    if narrowd::scp::is_requested(std::env::args_os().next().as_deref()) {
+        std::process::exit(narrowd::scp::main(std::env::args_os().skip(1)));
+    }
+
     let cli = Cli::parse();
 
     #[cfg(windows)]
