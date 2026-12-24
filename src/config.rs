@@ -485,9 +485,9 @@ impl AppConfig {
                     })?;
                 }
                 "maxauthattempts" | "maxauthtries" => {
-                    self.max_auth_attempts = values[0].parse::<usize>().with_context(|| {
-                        format!("invalid MaxAuthTries on line {line_number}")
-                    })?;
+                    self.max_auth_attempts = values[0]
+                        .parse::<usize>()
+                        .with_context(|| format!("invalid MaxAuthTries on line {line_number}"))?;
                 }
                 "authrejectiontime" => {
                     self.auth_rejection_time = parse_duration(values[0]).with_context(|| {
@@ -530,7 +530,9 @@ impl AppConfig {
                     let name = values[0];
                     if values.len() != 1
                         || name.len() > 64
-                        || !name.bytes().all(|byte| byte.is_ascii_graphic() && byte != b'-')
+                        || !name
+                            .bytes()
+                            .all(|byte| byte.is_ascii_graphic() && byte != b'-')
                     {
                         bail!("invalid ServerVersion on line {line_number}");
                     }
@@ -634,9 +636,7 @@ impl AppConfig {
             .collect::<Result<Vec<_>, _>>()?;
         let (begin, rate, full) = match numbers[..] {
             [full] => (usize::MAX, 100, full),
-            [begin, rate, full] if begin < full && (1..=100).contains(&rate) => {
-                (begin, rate, full)
-            }
+            [begin, rate, full] if begin < full && (1..=100).contains(&rate) => (begin, rate, full),
             _ => bail!("expected a number, or begin:rate:full"),
         };
         if full == 0 {
@@ -733,7 +733,10 @@ impl AppConfig {
         };
         add("MaxStartups", startups);
         for (name, value) in [
-            ("MaxUnauthConnectionsPerIp", self.max_unauth_connections_per_ip),
+            (
+                "MaxUnauthConnectionsPerIp",
+                self.max_unauth_connections_per_ip,
+            ),
             (
                 "MaxUnauthConnectionsPerSubnet",
                 self.max_unauth_connections_per_subnet,
@@ -742,7 +745,10 @@ impl AppConfig {
                 "NewConnectionsPerMinutePerIp",
                 self.new_connections_per_minute_per_ip,
             ),
-            ("NewConnectionsBurstPerIp", self.new_connections_burst_per_ip),
+            (
+                "NewConnectionsBurstPerIp",
+                self.new_connections_burst_per_ip,
+            ),
             ("MaxAuthTries", self.max_auth_attempts),
             ("KeepaliveMax", self.keepalive_max),
             ("ChannelBufferSize", self.channel_buffer_size),
@@ -971,7 +977,10 @@ mod tests {
         ] {
             assert!(described.lines().any(|found| found == line), "{line}");
         }
-        for text in [described.as_str(), &(described.clone() + "PerSourcePenalties no\n")] {
+        for text in [
+            described.as_str(),
+            &(described.clone() + "PerSourcePenalties no\n"),
+        ] {
             let mut again = AppConfig::defaults().unwrap();
             again.apply_text(text, Path::new("/")).unwrap();
             assert_eq!(again.describe() == described, text == described);

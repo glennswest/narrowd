@@ -424,7 +424,12 @@ impl AdmissionState {
         now: Instant,
     ) -> Option<Penalty> {
         let policy = &self.config.penalties;
-        if !policy.enabled || policy.exempt.iter().any(|network| network.contains(peer_ip)) {
+        if !policy.enabled
+            || policy
+                .exempt
+                .iter()
+                .any(|network| network.contains(peer_ip))
+        {
             return None;
         }
         let source = self.source(peer_ip);
@@ -775,7 +780,11 @@ mod tests {
             now = end;
         }
         // Another source is not affected.
-        drop(controller.try_acquire_at(address("192.168.1.11"), now).unwrap());
+        drop(
+            controller
+                .try_acquire_at(address("192.168.1.11"), now)
+                .unwrap(),
+        );
 
         let guard = controller
             .try_acquire_at(peer, now + Duration::from_secs(60))
@@ -837,19 +846,39 @@ mod tests {
             assert_eq!(controller.penalise_at(address(exempt), FAILED, now), None);
         }
         for other in ["10.2.0.1", "::2"] {
-            assert!(controller.penalise_at(address(other), FAILED, now).is_some());
+            assert!(
+                controller
+                    .penalise_at(address(other), FAILED, now)
+                    .is_some()
+            );
         }
         config.penalties.enabled = false;
         let controller = AdmissionController::new(config);
-        assert_eq!(controller.penalise_at(address("10.2.0.1"), FAILED, now), None);
+        assert_eq!(
+            controller.penalise_at(address("10.2.0.1"), FAILED, now),
+            None
+        );
     }
 
     #[test]
     fn networks_are_checked() {
-        for good in ["0.0.0.0/0", "192.0.2.0/24", "192.0.2.1/32", "2001:db8::/32", "::/0"] {
+        for good in [
+            "0.0.0.0/0",
+            "192.0.2.0/24",
+            "192.0.2.1/32",
+            "2001:db8::/32",
+            "::/0",
+        ] {
             assert_eq!(good.parse::<Network>().unwrap().to_string(), good);
         }
-        for bad in ["", "host", "192.0.2.0/33", "192.0.2.1/24", "::1/129", "1.2.3.4/x"] {
+        for bad in [
+            "",
+            "host",
+            "192.0.2.0/33",
+            "192.0.2.1/24",
+            "::1/129",
+            "1.2.3.4/x",
+        ] {
             assert!(bad.parse::<Network>().is_err(), "{bad}");
         }
         let everything: Network = "0.0.0.0/0".parse().unwrap();

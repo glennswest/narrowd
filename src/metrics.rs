@@ -56,7 +56,6 @@ impl ServerMetrics {
                     .fetch_add(1, Ordering::Relaxed);
             }
         }
-
     }
 
     pub fn record_penalty(&self) {
