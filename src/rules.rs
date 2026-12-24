@@ -753,10 +753,7 @@ impl KeyOptions {
                 ("no-agent-forwarding", None) => options.agent = false,
                 // What they are about does not exist in this server.
                 (
-                    "x11-forwarding"
-                    | "no-x11-forwarding"
-                    | "user-rc"
-                    | "no-user-rc"
+                    "x11-forwarding" | "no-x11-forwarding" | "user-rc" | "no-user-rc"
                     | "no-touch-required",
                     None,
                 )
@@ -1158,8 +1155,12 @@ mod tests {
         .unwrap();
         assert!(full.tty && full.forwarding && full.agent);
         assert!(!KeyOptions::parse("restrict").unwrap().agent);
-        assert!(KeyOptions::parse("restrict,agent-forwarding").unwrap().agent);
-        assert!(!limits(&rules("AllowAgentForwarding no"), "").agent);
+        assert!(
+            KeyOptions::parse("restrict,agent-forwarding")
+                .unwrap()
+                .agent
+        );
+        assert!(!limits(&rules("AllowAgentForwarding no"), "pty").agent);
         for bad in [("source-address", "192.0.2.0/24"), ("verify-required", "")] {
             assert!(read(&[bad], &[]).is_err(), "{bad:?}");
         }
