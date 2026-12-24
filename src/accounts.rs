@@ -37,6 +37,13 @@ pub struct AccountPolicy {
 /// Sessions that are remembered so that none logs in twice.
 const MAX_SESSIONS: usize = 65_536;
 
+/// Without it no account expires. A file that cannot be read refuses the login.
+#[cfg(not(test))]
+const SHADOW: &str = "/etc/shadow";
+/// Unit tests do not run as root, who alone can read the real one.
+#[cfg(test)]
+const SHADOW: &str = "/nonexistent/shadow";
+
 /// What a client signed to log in (RFC 4252 section 7).
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct LoginProof {
@@ -159,11 +166,11 @@ impl AccountPolicy {
         if !user.uid.is_root() && Path::new("/etc/nologin").exists() {
             bail!("/etc/nologin exists");
         }
-        match fs::read_to_string("/etc/shadow") {
+        match fs::read_to_string(SHADOW) {
             Ok(shadow) if expired(&shadow, name, today()) => bail!("the account has expired"),
             Ok(_) => {}
             Err(err) if err.kind() == ErrorKind::NotFound => {}
-            Err(err) => return Err(err).context("failed to read /etc/shadow"),
+            Err(err) => return Err(err).context(format!("failed to read {SHADOW}")),
         }
         Ok(Account {
             name: user.name,
