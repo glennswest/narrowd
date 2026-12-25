@@ -3,6 +3,8 @@ use std::collections::{BTreeMap, HashMap};
 use std::ffi::OsString;
 use std::io::{Error as IoError, ErrorKind};
 use std::net::SocketAddr;
+#[cfg(target_os = "linux")]
+use std::os::fd::{AsFd, OwnedFd};
 use std::panic::AssertUnwindSafe;
 use std::path::PathBuf;
 use std::pin::Pin;
@@ -45,21 +47,56 @@ pub async fn run(config: AppConfig) -> Result<()> {
     run_until_shutdown(config, std::future::pending()).await
 }
 
+/// Serve on the listening socket that is the standard input, which a service manager
+/// or a launcher has opened. `ListenAddress` and `Port` do not count then.
+#[cfg(target_os = "linux")]
+pub async fn run_on_input(config: AppConfig) -> Result<()> {
+    let input = std::io::stdin().as_fd().try_clone_to_owned()?;
+    // No program that is started later may get the socket.
+    rustix::stdio::dup2_stdin(std::fs::File::open("/dev/null")?)?;
+    let listener = listener_from(input).context("the standard input")?;
+    serve_sandboxed(config, Some(listener), std::future::pending()).await
+}
+
+#[cfg(target_os = "linux")]
+fn listener_from(input: OwnedFd) -> Result<TcpListener> {
+    if !rustix::net::sockopt::socket_acceptconn(&input).unwrap_or(false) {
+        return Err(anyhow!("is not a listening socket"));
+    }
+    let listener = std::net::TcpListener::from(input);
+    listener.local_addr().context("is not a TCP socket")?;
+    listener.set_nonblocking(true)?;
+    Ok(TcpListener::from_std(listener)?)
+}
+
 pub async fn run_until_shutdown<F>(config: AppConfig, shutdown: F) -> Result<()>
 where
     F: std::future::Future<Output = ()>,
 {
-    let state = Arc::new(AppState::bootstrap(config, None)?);
+    serve_sandboxed(config, None, shutdown).await
+}
 
+async fn serve_sandboxed<F>(
+    config: AppConfig,
+    listener: Option<TcpListener>,
+    shutdown: F,
+) -> Result<()>
+where
+    F: std::future::Future<Output = ()>,
+{
+    let state = Arc::new(AppState::bootstrap(config, None)?);
+    let listener = match listener {
+        Some(listener) => listener,
+        None => {
+            let place = (state.config.listen_address.as_str(), state.config.port);
+            TcpListener::bind(place).await?
+        }
+    };
     info!(
-        "starting narrowd on {}:{} with {} host key(s)",
-        state.config.listen_address,
-        state.config.port,
+        "starting narrowd on {} with {} host key(s)",
+        listener.local_addr()?,
         state.host_keys.len()
     );
-
-    let listener =
-        TcpListener::bind((state.config.listen_address.as_str(), state.config.port)).await?;
     sandbox::enable_no_new_privs()?;
     let keys_file = (!state.manages_accounts()).then_some(&*state.config.authorized_keys_file);
     sandbox::apply_preauth_sandbox(keys_file)?;
@@ -2488,6 +2525,23 @@ mod tests {
             ssh_config.preferred.compression.as_ref(),
             &[russh::compression::NONE]
         );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn takes_only_a_listening_tcp_socket() {
+        let own = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = own.local_addr().unwrap();
+        let client = std::net::TcpStream::connect(address).unwrap();
+        assert!(listener_from(client.into()).is_err());
+        assert!(listener_from(std::fs::File::open("/dev/null").unwrap().into()).is_err());
+        let directory = TempDir::new().unwrap();
+        let other = std::os::unix::net::UnixListener::bind(directory.path().join("s")).unwrap();
+        assert!(listener_from(other.into()).is_err());
+        // The connection from above still waits there.
+        let listener = listener_from(own.into()).unwrap();
+        assert_eq!(listener.local_addr().unwrap(), address);
+        assert!(listener.accept().await.is_ok());
     }
 
     #[tokio::test]
