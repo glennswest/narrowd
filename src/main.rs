@@ -35,6 +35,12 @@ struct Cli {
     #[arg(long)]
     print_sample_config: bool,
 
+    /// Take the listening socket that is this program's standard input, instead of
+    /// one of our own for ListenAddress and Port (Linux only).
+    #[cfg(target_os = "linux")]
+    #[arg(long)]
+    listener_on_stdin: bool,
+
     /// Append application logs to a rotating log file.
     #[arg(long)]
     log_file: Option<PathBuf>,
@@ -145,5 +151,9 @@ async fn run_cli(cli: Cli) -> Result<()> {
         return Ok(());
     }
 
+    #[cfg(target_os = "linux")]
+    if cli.listener_on_stdin {
+        return sshd::run_on_input(config).await;
+    }
     sshd::run(config).await
 }

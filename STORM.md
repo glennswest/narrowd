@@ -65,6 +65,10 @@ The helper also works out what a login may do (`src/rules.rs`), from the setting
 
 **Known limit:** one process serves all connections, where OpenSSH has one for each. Someone who takes it over cannot log in as a user who is not there, but controls the connections of everybody who is, and of everybody who logs in after that. That process also holds the host keys.
 
+## A socket from a service manager
+
+With `--listener-on-stdin` the daemon takes the listening TCP socket that is its standard input, and `ListenAddress` and `Port` do not count. stormshell-admin's launcher starts it so when systemd or rustysd holds the port. The daemon puts `/dev/null` in its place before anything else, so no program of a login has the socket.
+
 ## Sessions that outlive their connection
 
 A client that asks for it can lose its link, log in again from any address, and go on with the same shell or command (`src/resume.rs`; `ssh` in stormshell-admin does). Other clients notice nothing: without the request, a session ends with its connection.
