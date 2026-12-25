@@ -196,9 +196,9 @@ under the "attacker has no stolen key" assumption, see
 - Security automation also includes `cargo audit`, `cargo deny`, CodeQL analysis,
   and GitHub dependency review on pull requests. Dependency review fails closed
   when the repository dependency graph is unavailable.
-- This `storm` branch accepts RSA user keys, so the `rsa` crate is in the build.
-  [`STORM.md`](STORM.md) says why its advisory is accepted, and how upstream
-  changes come in.
+- This `storm` branch uses RSA keys, so the `rsa` crate is in the build, at 0.10,
+  which fixes RUSTSEC-2023-0071. [`STORM.md`](STORM.md) has the policy, and how
+  upstream changes come in.
 
 ## Quick start
 

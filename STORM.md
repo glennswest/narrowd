@@ -19,7 +19,7 @@ Only a reviewed merge brings upstream code in:
 
 ## Where the policy differs from upstream's
 
-- RSA user keys are accepted, with SHA-2 signatures only, so the `rsa` crate is in the build, at 0.10, which fixes RUSTSEC-2023-0071. The daemon only verifies RSA signatures: an RSA host key is left out, with a line in the log.
+- RSA user keys are accepted, with SHA-2 signatures only, so the `rsa` crate is in the build, at 0.10, which fixes RUSTSEC-2023-0071. An RSA host key signs with SHA-2 only too.
 - Started as root, the daemon serves every local user, as described below. Upstream's packaged launcher refuses to run as root.
 - The upstream workflows in `.github` do not run for this branch.
 
@@ -30,7 +30,8 @@ A daemon that runs as root lets each user of `/etc/passwd` log in, as OpenSSH do
 | Setting | Default for root | Difference from OpenSSH |
 |---|---|---|
 | `HostCertificate` | none | One for each `HostKey` that has one. A bad one is a warning in the log |
-| `HostKey` | `/etc/ssh/ssh_host_{ed25519,ecdsa,rsa}_key`, those that exist | An RSA key is not used. If there is no key, an Ed25519 key is made |
+| `HostKey` | `/etc/ssh/ssh_host_{ed25519,ecdsa,rsa}_key`, those that exist | Also in PEM. If there is no key, an Ed25519 key is made |
+| `RequiredRSASize` | `1024` | Not less than 1024. More than 8192 bits are not supported |
 | `AuthorizedKeysFile` | `.ssh/authorized_keys .ssh/authorized_keys2` | `%h`, `%u` and `%%` are known. The options in front of a key are described below |
 | `StrictModes` | `yes` | |
 | `AllowUsers`, `DenyUsers`, `AllowGroups`, `DenyGroups` | everybody | `*`, `?` and `user@address`; no `!`, and no names of hosts |

@@ -182,6 +182,9 @@ impl fmt::Display for ExecMode {
     }
 }
 
+/// OpenSSH's default. The library refuses shorter keys whatever is set.
+pub const LEAST_RSA_SIZE: u32 = 1024;
+
 #[derive(Clone, Debug)]
 pub struct AppConfig {
     pub listen_address: String,
@@ -189,6 +192,8 @@ pub struct AppConfig {
     /// Those that exist are used. The first is made if none can be used.
     pub host_keys: Vec<PathBuf>,
     pub host_certificates: Vec<PathBuf>,
+    /// In bits, for host keys, the keys of users and their authorities.
+    pub required_rsa_size: u32,
     /// The keys of the daemon's own user, unless `accounts` is set.
     pub authorized_keys_file: PathBuf,
     /// Set for root: every local user can log in, as with OpenSSH.
@@ -277,12 +282,14 @@ impl AppConfig {
             port: 2222,
             host_keys,
             host_certificates: Vec::new(),
+            required_rsa_size: LEAST_RSA_SIZE,
             #[cfg(unix)]
             accounts: root.then(|| crate::executor::AccountPolicy {
                 rules: crate::rules::Rules::default(),
                 blocks: Vec::new(),
                 limits: Limits::default(),
                 strict_modes: true,
+                required_rsa_size: LEAST_RSA_SIZE,
                 max_size: 0,
                 max_entries: 0,
                 shell: None,
@@ -336,6 +343,7 @@ impl AppConfig {
     fn validate(&mut self) -> Result<()> {
         #[cfg(unix)]
         if let Some(accounts) = &mut self.accounts {
+            accounts.required_rsa_size = self.required_rsa_size;
             accounts.max_size = self.authorized_keys_max_size;
             accounts.max_entries = self.authorized_keys_max_entries;
         }
@@ -516,6 +524,15 @@ impl AppConfig {
                     self.kex_start_timeout = parse_duration(values[0]).with_context(|| {
                         format!("invalid KexStartTimeout on line {line_number}")
                     })?;
+                }
+                "requiredrsasize" => {
+                    self.required_rsa_size = values[0]
+                        .parse()
+                        .ok()
+                        .filter(|bits| *bits >= LEAST_RSA_SIZE)
+                        .with_context(|| {
+                            format!("invalid RequiredRSASize on line {line_number}")
+                        })?;
                 }
                 "maxauthattempts" | "maxauthtries" => {
                     self.max_auth_attempts = values[0]
@@ -757,6 +774,7 @@ impl AppConfig {
         for certificate in &self.host_certificates {
             add("HostCertificate", certificate.display().to_string());
         }
+        add("RequiredRSASize", self.required_rsa_size.to_string());
         #[cfg(unix)]
         let accounts = self.accounts.as_ref();
         #[cfg(unix)]
@@ -1079,6 +1097,21 @@ mod tests {
         }
     }
 
+    #[test]
+    fn rsa_keys_have_a_least_size() {
+        let size = |text: &str| {
+            let mut config = AppConfig::defaults().unwrap();
+            config
+                .apply_text(text, Path::new("/"))
+                .map(|()| config.required_rsa_size)
+        };
+        assert_eq!(size("").unwrap(), 1024);
+        assert_eq!(size("RequiredRSASize 3072\n").unwrap(), 3072);
+        for bad in ["512", "0", "-1", "many"] {
+            assert!(size(&format!("RequiredRSASize {bad}\n")).is_err(), "{bad}");
+        }
+    }
+
     #[cfg(unix)]
     #[test]
     fn match_blocks_take_the_settings_after_them() {
@@ -1089,6 +1122,7 @@ mod tests {
                 blocks: Vec::new(),
                 limits: Limits::default(),
                 strict_modes: true,
+                required_rsa_size: LEAST_RSA_SIZE,
                 max_size: 0,
                 max_entries: 0,
                 shell: None,

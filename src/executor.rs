@@ -3088,6 +3088,7 @@ mod windows_tests {
             blocks: Vec::new(),
             limits: Limits::default(),
             strict_modes: true,
+            required_rsa_size: 1024,
             max_size: 1,
             max_entries: 1,
             shell: None,

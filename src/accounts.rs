@@ -36,6 +36,8 @@ pub struct AccountPolicy {
     /// Where the rules say nothing.
     pub limits: Limits,
     pub strict_modes: bool,
+    /// In bits, for a user's key and the key of an authority.
+    pub required_rsa_size: u32,
     pub max_size: usize,
     pub max_entries: usize,
     /// Used instead of the shell in the passwd file.
@@ -287,6 +289,13 @@ impl AccountPolicy {
     pub async fn check_key(&self, name: &str, peer: IpAddr, blob: &[u8]) -> Result<Approved> {
         let (account, rules) = self.account(name, peer)?;
         let credential = Credential::read(blob)?;
+        let is_short = |key| crate::sshd::is_short_rsa_key(key, self.required_rsa_size);
+        if is_short(credential.key().key_data())
+            || matches!(&credential, Credential::Certificate(certificate)
+                if is_short(certificate.signature_key()))
+        {
+            bail!("an RSA key is shorter than RequiredRSASize");
+        }
         let key = credential.key().to_bytes()?;
         self.check_revoked(&rules, &key)?;
         let attempt = Attempt {
@@ -776,6 +785,7 @@ mod tests {
             blocks: Vec::new(),
             limits: Limits::default(),
             strict_modes: true,
+            required_rsa_size: 1024,
             max_size: 4096,
             max_entries: 16,
             shell: None,

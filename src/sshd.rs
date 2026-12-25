@@ -199,7 +199,7 @@ struct AppState {
 impl AppState {
     fn bootstrap(config: AppConfig, executor_program: Option<OsString>) -> Result<Self> {
         let home_dir = dirs::home_dir().context("unable to determine home directory")?;
-        let host_keys = load_host_keys(&config.host_keys)?;
+        let host_keys = load_host_keys(&config.host_keys, config.required_rsa_size)?;
         let host_certificates = load_host_certificates(&config.host_certificates, &host_keys);
         let daemon_username = daemon_username()?;
         #[cfg(unix)]
@@ -925,6 +925,14 @@ impl ClientHandler {
                     "unsupported public key algorithm {:?}",
                     public_key.algorithm()
                 ),
+            );
+            return Ok(Auth::reject());
+        }
+
+        if is_short_rsa_key(public_key.key_data(), self.state.config.required_rsa_size) {
+            self.record_auth_failure(
+                "auth-reject-key-size",
+                "the RSA key is shorter than RequiredRSASize",
             );
             return Ok(Auth::reject());
         }
@@ -1834,16 +1842,17 @@ where
         .map_err(Into::into)
 }
 
-/// The usable ones of the host keys, or a new one at the first path. RSA keys are
-/// left out for now (stormshell-admin#71); every client can use another key.
-fn load_host_keys(paths: &[PathBuf]) -> Result<Vec<PrivateKey>> {
+/// The usable ones of the host keys, or a new one at the first path.
+fn load_host_keys(paths: &[PathBuf], required_rsa_size: u32) -> Result<Vec<PrivateKey>> {
     let first = paths.first().context("no HostKey is configured")?;
     let mut keys: Vec<PrivateKey> = Vec::new();
     let mut first_error = None;
     for path in paths.iter().filter(|path| path.exists()) {
         match load_or_generate_host_key(path) {
-            Ok(key) if matches!(key.algorithm(), Algorithm::Rsa { .. }) => {
-                info!("host key {} is not used: RSA", path.display());
+            Ok(key) if is_short_rsa_key(key.public_key().key_data(), required_rsa_size) => {
+                let err = anyhow!("it is shorter than RequiredRSASize");
+                warn!("host key {} is not used: {err}", path.display());
+                first_error.get_or_insert(err);
             }
             // One key for each algorithm can be offered.
             Ok(key) if keys.iter().any(|own| own.algorithm() == key.algorithm()) => {
@@ -1863,9 +1872,6 @@ fn load_host_keys(paths: &[PathBuf]) -> Result<Vec<PrivateKey>> {
         // Never in place of a key that is there and cannot be used.
         if let Some(err) = first_error {
             return Err(err);
-        }
-        if first.exists() {
-            anyhow::bail!("host key {} is an RSA key", first.display());
         }
         keys.push(load_or_generate_host_key(first)?);
     }
@@ -1901,9 +1907,29 @@ fn load_host_certificates(paths: &[PathBuf], keys: &[PrivateKey]) -> Vec<ssh_key
     certificates
 }
 
+/// In OpenSSH's format, or in PEM, as cloud-init's users often give an RSA key.
+fn read_host_key(path: &std::path::Path) -> Result<PrivateKey> {
+    let text = std::fs::read_to_string(path)?;
+    let key = if text.contains("BEGIN OPENSSH PRIVATE KEY") {
+        PrivateKey::from_openssh(&text)?
+    } else {
+        russh::keys::decode_secret_key(&text, None)?
+    };
+    // The numbers of an RSA key are not checked before it signs.
+    if matches!(key.algorithm(), Algorithm::Rsa { .. }) {
+        let signature = key
+            .sign("host-key", ssh_key::HashAlg::Sha512, b"test")
+            .context("it cannot sign")?;
+        key.public_key()
+            .verify("host-key", b"test", &signature)
+            .context("its two halves do not belong together")?;
+    }
+    Ok(key)
+}
+
 fn load_or_generate_host_key(path: &PathBuf) -> Result<PrivateKey> {
     if path.exists() {
-        let key = PrivateKey::read_openssh_file(path)
+        let key = read_host_key(path)
             .with_context(|| format!("failed to read host key {}", path.display()))?;
         verify_private_host_key_file_permissions(path)?;
         return Ok(key);
@@ -2097,6 +2123,10 @@ pub(crate) fn is_user_key_algorithm_allowed(algorithm: &ssh_key::Algorithm) -> b
     )
 }
 
+pub(crate) fn is_short_rsa_key(key: &ssh_key::public::KeyData, required: u32) -> bool {
+    key.rsa().is_some_and(|key| key.key_size() < required)
+}
+
 fn user_signature_algorithms() -> Vec<ssh_key::Algorithm> {
     let ecdsa = |curve| ssh_key::Algorithm::Ecdsa { curve };
     let rsa = |hash| ssh_key::Algorithm::Rsa { hash: Some(hash) };
@@ -2123,7 +2153,7 @@ fn public_exposure_preferred() -> russh::Preferred {
         ]),
         // Sent to clients as server-sig-algs, so it lists every user key
         // algorithm accepted below. A client signs with an RSA key only when
-        // this names a SHA-2 variant. No RSA host key is loaded.
+        // this names a SHA-2 variant. An RSA host key signs with these too.
         key: Cow::Owned(user_signature_algorithms()),
         // For clients only. The server offers the certificates that it has.
         host_key_certificates: Cow::Borrowed(&[]),
@@ -2306,14 +2336,46 @@ mod tests {
     }
 
     #[test]
-    fn rsa_is_used_for_verification_only() {
-        // RUSTSEC-2023-0071 is a timing leak of private key operations. This
-        // build verifies client signatures and never holds an RSA private key.
-        let host_key =
-            PrivateKey::random(&mut UnwrapErr(getrandom::SysRng), Algorithm::Ed25519).unwrap();
-        assert_eq!(host_key.algorithm(), Algorithm::Ed25519);
-        let mut accepted = user_signature_algorithms().into_iter();
-        assert!(accepted.all(|algorithm| is_user_key_algorithm_allowed(&algorithm)));
+    fn rsa_signatures_are_made_with_sha_2_only() {
+        let offered = public_exposure_preferred().key;
+        assert!(offered.iter().all(is_user_key_algorithm_allowed));
+        assert!(!offered.contains(&Algorithm::Rsa { hash: None }));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn uses_rsa_host_keys_in_both_formats() {
+        use russh::keys::ssh_key::private::RsaKeypair;
+        let tempdir = TempDir::new().unwrap();
+        let path = tempdir.path().join("rsa");
+        let make = || RsaKeypair::random(&mut UnwrapErr(getrandom::SysRng), 2048).unwrap();
+        let pair = make();
+        let key = PrivateKey::from(pair.clone());
+        let write = |text: &str| {
+            std::fs::write(&path, text).unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        };
+        let load = |required| load_host_keys(std::slice::from_ref(&path), required);
+        let mut pem = Vec::new();
+        russh::keys::encode_pkcs8_pem(&key, &mut pem).unwrap();
+        let own = key.to_openssh(ssh_key::LineEnding::LF).unwrap();
+        for text in [own.as_str(), std::str::from_utf8(&pem).unwrap()] {
+            write(text);
+            let found = load(1024).unwrap();
+            assert_eq!(found.len(), 1);
+            assert_eq!(
+                found[0].public_key().key_data(),
+                key.public_key().key_data()
+            );
+            // Too short, it is not used, and nothing is put in its place.
+            assert!(load(3072).is_err());
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), text);
+        }
+        // The private half of another key.
+        let mixed = RsaKeypair::new(make().public().clone(), pair.private().clone()).unwrap();
+        let mixed = PrivateKey::from(mixed);
+        write(&mixed.to_openssh(ssh_key::LineEnding::LF).unwrap());
+        assert!(load(1024).is_err());
     }
 
     #[cfg(unix)]
@@ -2354,19 +2416,19 @@ mod tests {
         let paths = [path("ed25519"), path("ecdsa")];
 
         write("ecdsa", Algorithm::Ecdsa { curve });
-        let keys = load_host_keys(&paths).unwrap();
+        let keys = load_host_keys(&paths, 1024).unwrap();
         assert_eq!(keys.len(), 1);
         assert_eq!(keys[0].algorithm(), Algorithm::Ecdsa { curve });
         assert!(!path("ed25519").exists());
 
         write("ed25519", Algorithm::Ed25519);
-        assert_eq!(load_host_keys(&paths).unwrap().len(), 2);
+        assert_eq!(load_host_keys(&paths, 1024).unwrap().len(), 2);
 
         std::fs::set_permissions(path("ed25519"), std::fs::Permissions::from_mode(0o644)).unwrap();
-        assert_eq!(load_host_keys(&paths).unwrap().len(), 1);
+        assert_eq!(load_host_keys(&paths, 1024).unwrap().len(), 1);
         std::fs::remove_file(path("ecdsa")).unwrap();
         let before = std::fs::read(path("ed25519")).unwrap();
-        assert!(load_host_keys(&paths).is_err());
+        assert!(load_host_keys(&paths, 1024).is_err());
         assert_eq!(std::fs::read(path("ed25519")).unwrap(), before);
     }
 
