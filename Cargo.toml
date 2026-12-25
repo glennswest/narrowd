@@ -38,3 +38,9 @@ windows-service = "0.8.1"
 
 [dev-dependencies]
 tempfile = "3.23.0"
+
+# Without this a test takes long to make an RSA key.
+[profile.dev.package]
+crypto-bigint = { opt-level = 3 }
+crypto-primes = { opt-level = 3 }
+rsa = { opt-level = 3 }
