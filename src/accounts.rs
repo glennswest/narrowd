@@ -19,6 +19,7 @@ use nix::fcntl::OFlag;
 use nix::unistd::{Gid, Group, Uid, User};
 use russh::keys::signature::Verifier;
 use russh::keys::ssh_encoding::{Decode, Decoder, Encode};
+use russh::keys::ssh_key::public::KeyData;
 use russh::keys::ssh_key::{Algorithm, Certificate, HashAlg, PublicKey, Signature};
 use serde::{Deserialize, Serialize};
 use tokio::io::AsyncReadExt;
@@ -289,7 +290,7 @@ impl AccountPolicy {
     pub async fn check_key(&self, name: &str, peer: IpAddr, blob: &[u8]) -> Result<Approved> {
         let (account, rules) = self.account(name, peer)?;
         let credential = Credential::read(blob)?;
-        let is_short = |key| crate::sshd::is_short_rsa_key(key, self.required_rsa_size);
+        let is_short = |key: &KeyData| crate::sshd::is_short_rsa_key(key, self.required_rsa_size);
         if is_short(credential.key().key_data())
             || matches!(&credential, Credential::Certificate(certificate)
                 if is_short(certificate.signature_key()))
