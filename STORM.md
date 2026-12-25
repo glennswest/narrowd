@@ -19,7 +19,7 @@ Only a reviewed merge brings upstream code in:
 
 ## Where the policy differs from upstream's
 
-- RSA user keys are accepted, with SHA-2 signatures only, so the `rsa` crate is in the build. It is affected by RUSTSEC-2023-0071, a timing attack on private-key operations. The daemon only verifies RSA signatures: an RSA host key is left out, with a line in the log. The update is tracked in [stormshell-admin#55](https://github.com/glennswest/stormshell-admin/issues/55).
+- RSA user keys are accepted, with SHA-2 signatures only, so the `rsa` crate is in the build, at 0.10, which fixes RUSTSEC-2023-0071. The daemon only verifies RSA signatures: an RSA host key is left out, with a line in the log.
 - Started as root, the daemon serves every local user, as described below. Upstream's packaged launcher refuses to run as root.
 - The upstream workflows in `.github` do not run for this branch.
 

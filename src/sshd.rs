@@ -21,7 +21,7 @@ use log::{debug, error, info, warn};
 use nix::unistd::{User, getuid};
 use portable_pty::PtySize;
 use russh::keys::{Algorithm, PrivateKey, ssh_key};
-use russh::server::{self, Auth, Msg, Session};
+use russh::server::{self, Auth, Msg, PublicKeyOffer, Session, VerifiedPublicKey};
 use russh::{Channel, ChannelId, ChannelMsg, MethodKind, MethodSet};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::net::{TcpListener, TcpStream};
@@ -1038,9 +1038,9 @@ impl server::Handler for ClientHandler {
     async fn auth_publickey_offered(
         &mut self,
         user: &str,
-        public_key: &ssh_key::PublicKey,
+        offer: PublicKeyOffer<'_>,
     ) -> Result<Auth, Self::Error> {
-        self.authorize_key(user, public_key, None).await
+        self.authorize_key(user, offer.public_key, None).await
     }
 
     async fn auth_openssh_certificate_offered(
@@ -1073,9 +1073,9 @@ impl server::Handler for ClientHandler {
     async fn auth_publickey(
         &mut self,
         user: &str,
-        public_key: &ssh_key::PublicKey,
+        key: VerifiedPublicKey<'_>,
     ) -> Result<Auth, Self::Error> {
-        let auth = self.authorize_key(user, public_key, None).await?;
+        let auth = self.authorize_key(user, key.public_key, None).await?;
         self.accepted_user = matches!(auth, Auth::Accept).then(|| user.to_string());
         Ok(auth)
     }
