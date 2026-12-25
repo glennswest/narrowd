@@ -184,6 +184,7 @@ impl fmt::Display for ExecMode {
 
 /// OpenSSH's default. The library refuses shorter keys whatever is set.
 pub const LEAST_RSA_SIZE: u32 = 1024;
+const MAX_KNOCK_OPEN_TIME: Duration = Duration::from_secs(24 * 60 * 60);
 
 #[derive(Clone, Debug)]
 pub struct AppConfig {
@@ -225,6 +226,11 @@ pub struct AppConfig {
     pub source_prefix_v4: u8,
     pub source_prefix_v6: u8,
     pub penalties: PenaltyPolicy,
+    /// Set: the port is closed until one of these keys has signed a knock.
+    pub knock_keys_file: Option<PathBuf>,
+    /// UDP
+    pub knock_port: u16,
+    pub knock_open_time: Duration,
     /// All that the daemon says about itself: `SSH-2.0-` and this.
     pub server_version: String,
     pub inactivity_timeout: Duration,
@@ -323,6 +329,9 @@ impl AppConfig {
             source_prefix_v4: 32,
             source_prefix_v6: 64,
             penalties: PenaltyPolicy::default(),
+            knock_keys_file: None,
+            knock_port: 62201,
+            knock_open_time: Duration::from_secs(60),
             server_version: "ssh".to_string(),
             inactivity_timeout: Duration::from_secs(15 * 60),
             session_resume_time: Duration::from_secs(60 * 60),
@@ -574,6 +583,25 @@ impl AppConfig {
                         .with_context(|| {
                             format!("invalid PerSourceNetBlockSize on line {line_number}")
                         })?;
+                }
+                "knockkeysfile" => {
+                    self.knock_keys_file = match rest {
+                        "none" => None,
+                        file => Some(resolve_config_path(file, base_dir)?),
+                    };
+                }
+                "knockport" => {
+                    self.knock_port = values[0]
+                        .parse()
+                        .ok()
+                        .filter(|port| *port != 0)
+                        .with_context(|| format!("invalid KnockPort on line {line_number}"))?;
+                }
+                "knockopentime" => {
+                    self.knock_open_time = parse_duration(values[0])
+                        .ok()
+                        .filter(|time| !time.is_zero() && *time <= MAX_KNOCK_OPEN_TIME)
+                        .with_context(|| format!("invalid KnockOpenTime on line {line_number}"))?;
                 }
                 "serverversion" => {
                     // RFC 4253 4.2: printable, no space and no minus sign.
@@ -879,6 +907,13 @@ impl AppConfig {
             "PerSourceNetBlockSize",
             format!("{}:{}", self.source_prefix_v4, self.source_prefix_v6),
         );
+        let knock_keys = self.knock_keys_file.as_ref();
+        add(
+            "KnockKeysFile",
+            knock_keys.map_or("none".to_string(), |file| file.display().to_string()),
+        );
+        add("KnockPort", self.knock_port.to_string());
+        add("KnockOpenTime", time(self.knock_open_time));
         add("ServerVersion", self.server_version.clone());
         add("NoDelay", yes(self.nodelay));
         add("LogLevel", self.log_level.to_string());
@@ -1072,7 +1107,8 @@ mod tests {
         let text = "HostKey /k1\nHostKey /k2\nMaxStartups 10:30:100\nMaxAuthTries 6\n\
             PerSourcePenalties authfail:1500ms crash:2m\nServerVersion server\n\
             PerSourcePenaltyExemptList 10.0.0.0/8,2001:db8::/32 192.0.2.1\n\
-            PerSourceNetBlockSize 24:56\nPermitTTY no\nLoginGraceTime 1m\n";
+            PerSourceNetBlockSize 24:56\nPermitTTY no\nLoginGraceTime 1m\n\
+            KnockKeysFile /keys\nKnockPort 7000\nKnockOpenTime 2m\n";
         config.apply_text(text, Path::new("/")).unwrap();
         let described = config.describe();
         for line in [
@@ -1084,6 +1120,9 @@ mod tests {
             "PerSourceNetBlockSize 24:56",
             "ServerVersion server",
             "PermitTTY no",
+            "KnockKeysFile /keys",
+            "KnockPort 7000",
+            "KnockOpenTime 120s",
         ] {
             assert!(described.lines().any(|found| found == line), "{line}");
         }
@@ -1177,6 +1216,9 @@ mod tests {
             "PerSourcePenalties max:9999999h",
             "PerSourcePenaltyExemptList 10.0.0.1/8",
             "PerSourceNetBlockSize 33:64",
+            "KnockPort 0",
+            "KnockOpenTime 0",
+            "KnockOpenTime 25h",
             "ServerVersion OpenSSH-9",
             "ServerVersion two words",
         ] {

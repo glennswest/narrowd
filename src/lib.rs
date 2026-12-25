@@ -5,6 +5,7 @@ mod accounts;
 mod admission;
 mod authorized_keys;
 pub mod executor;
+mod knock;
 mod log_limiter;
 pub mod logging;
 mod metrics;

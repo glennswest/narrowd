@@ -112,4 +112,25 @@ A connection that ends without a login makes the daemon refuse its source for a 
 
 Everybody behind one address is one source, and one login ends the penalty for all of them.
 
+## A closed port that opens for a knock
+
+With `KnockKeysFile` nobody can connect until a signed UDP packet has come from the same address (`src/knock.rs`). Without it nothing of this happens.
+
+| Setting | Default | |
+|---|---|---|
+| `KnockKeysFile` | `none` | Public keys, one on each line, without options. Read at the start. As root, only root may be able to change it |
+| `KnockPort` | `62201` | UDP, at the address of the listener |
+| `KnockOpenTime` | `60s` | How long new connections can come from that address |
+
+- **The packet** is the line `stormssh-knock 1 SECONDS RANDOM` and what `ssh-keygen -Y sign -n knock@stormssh` makes of it. `SECONDS` is the time since 1970, and `RANDOM` is 32 hexadecimal digits.
+- **It counts once**, and only if its time is within two minutes of ours and it is not older than the service. So the clocks have to be right.
+- **Others see no port:** a classic BPF filter at the listening socket makes the kernel drop their packets, without an answer (`tcp_filter` in `net/ipv4/tcp_ipv4.c`, Linux mainline at 204d9a62039b). Where the kernel has no such filter, the connection is closed at once, and the port can be seen.
+- **Connections go on** when the time is over. At most 128 addresses are open at once.
+- A knock opens the port and nothing else: the login is the same as without it, and penalties count.
+- It does not work with `--listener-on-stdin`, because before the first connection nobody would hear a knock. The daemon refuses to start then.
+
+**Limits:** everybody behind the same address can connect too. Somebody who can stop the packet on its way and send it from another address can open the port for that one. The same packet also works at another server that has the key, because it does not name the server.
+
+## What a scanner sees
+
 The banner names no software. An unknown user, a user without the key and a refused account get the same answer after the same time. The list of algorithms is the same on every connection, but it still differs from OpenSSH's, so a scanner can tell that this is another server.

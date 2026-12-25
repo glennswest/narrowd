@@ -617,7 +617,7 @@ fn chroot_path(pattern: &str, account: &Account) -> Result<PathBuf> {
 }
 
 /// Whether that is so for the file and every directory above it.
-fn only_root_changes(path: &Path) -> Result<()> {
+pub(crate) fn only_root_changes(path: &Path) -> Result<()> {
     for part in fs::canonicalize(path)?.ancestors() {
         let found = fs::metadata(part)?;
         if found.uid() != 0 || found.mode() & 0o022 != 0 {

@@ -613,6 +613,73 @@ async fn spawn_server(config: AppConfig) -> Result<(SocketAddr, JoinHandle<Resul
     Ok((addr, task))
 }
 
+#[tokio::test]
+async fn the_port_is_closed_until_a_known_key_knocks() -> Result<()> {
+    let tempdir = TempDir::new()?;
+    let key = generate_ed25519_key()?;
+    let public = format!("{}\n", key.public_key().to_openssh()?);
+    let knock_keys = tempdir.path().join("knock_keys");
+    std::fs::write(&knock_keys, &public)?;
+    let knock_port = std::net::UdpSocket::bind(("127.0.0.1", 0))?
+        .local_addr()?
+        .port();
+    let config = test_config(&tempdir, &public, |config| {
+        config.knock_keys_file = Some(knock_keys);
+        config.knock_port = knock_port;
+        config.knock_open_time = Duration::from_secs(2);
+    })?;
+    let (addr, task) = spawn_server(config).await?;
+    let is_closed = || async {
+        // Without the kernel's filter it is closed at once instead.
+        match timeout(Duration::from_millis(500), TcpStream::connect(addr)).await {
+            Err(_) => true,
+            Ok(Err(_)) => true,
+            Ok(Ok(mut stream)) => !matches!(stream.read_u8().await, Ok(b'S')),
+        }
+    };
+    let socket = tokio::net::UdpSocket::bind(("127.0.0.1", 0)).await?;
+    let knock = |key: &PrivateKey, random: &str| -> Result<String> {
+        let time = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?;
+        let line = format!("stormssh-knock 1 {} {random}\n", time.as_secs());
+        let signature = ssh_key::SshSig::sign(
+            key,
+            "knock@stormssh",
+            ssh_key::HashAlg::Sha512,
+            line.as_bytes(),
+        )?;
+        Ok(line + &signature.to_pem(ssh_key::LineEnding::LF)?)
+    };
+    assert!(is_closed().await);
+    let stranger = knock(&generate_ed25519_key()?, &"1".repeat(32))?;
+    socket
+        .send_to(stranger.as_bytes(), ("127.0.0.1", knock_port))
+        .await?;
+    assert!(is_closed().await);
+
+    let good = knock(&key, &"2".repeat(32))?;
+    socket
+        .send_to(good.as_bytes(), ("127.0.0.1", knock_port))
+        .await?;
+    sleep(Duration::from_millis(100)).await;
+    let session = connect_client(addr).await?;
+    sleep(Duration::from_millis(2200)).await;
+    assert!(is_closed().await);
+    // The same packet does not open it again, and the connection is still there.
+    socket
+        .send_to(good.as_bytes(), ("127.0.0.1", knock_port))
+        .await?;
+    assert!(is_closed().await);
+    let mut session = session;
+    let user = daemon_username()?;
+    let login = session
+        .authenticate_publickey(&user, PrivateKeyWithHashAlg::new(Arc::new(key), None))
+        .await?;
+    assert!(login.success());
+
+    task.abort();
+    Ok(())
+}
+
 async fn connect_client(
     addr: SocketAddr,
 ) -> Result<client::Handle<AcceptAnyServerKey>, russh::Error> {

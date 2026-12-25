@@ -37,6 +37,7 @@ use crate::executor::{
     self, ExecutorClient, ProcessInput, ProcessOutput, ProcessRequest, SerializablePtyRequest,
     SerializablePtySize, ServiceStream, is_env_allowed,
 };
+use crate::knock::{Door, Guard, Knock};
 use crate::log_limiter::{LogDecision, LogKey, LogLimiter};
 use crate::metrics::ServerMetrics;
 use crate::resume::{self, Program, Sessions, Wish};
@@ -84,6 +85,13 @@ async fn serve_sandboxed<F>(
 where
     F: std::future::Future<Output = ()>,
 {
+    if listener.is_some() && config.knock_keys_file.is_some() {
+        // Whoever holds that socket starts this program with the first connection, and
+        // before that nobody would hear a knock.
+        return Err(anyhow!(
+            "KnockKeysFile needs a port of our own, and not the socket of a service manager"
+        ));
+    }
     let state = Arc::new(AppState::bootstrap(config, None)?);
     let listener = match listener {
         Some(listener) => listener,
@@ -97,10 +105,39 @@ where
         listener.local_addr()?,
         state.host_keys.len()
     );
+    let door = close_door(&state, &listener).await?;
     sandbox::enable_no_new_privs()?;
     let keys_file = (!state.manages_accounts()).then_some(&*state.config.authorized_keys_file);
     sandbox::apply_preauth_sandbox(keys_file)?;
-    run_with_listener_until_shutdown(state, listener, shutdown).await
+    run_with_listener_until_shutdown(state, listener, door, shutdown).await
+}
+
+/// With `KnockKeysFile`, keep the port closed until somebody knocks.
+async fn close_door(state: &AppState, listener: &TcpListener) -> Result<Option<Door>> {
+    let config = &state.config;
+    let Some(file) = &config.knock_keys_file else {
+        return Ok(None);
+    };
+    #[cfg(unix)]
+    if state.manages_accounts() {
+        crate::accounts::only_root_changes(file).context("KnockKeysFile")?;
+    }
+    let guard = Guard::read(file, config.required_rsa_size, config.knock_open_time)?;
+    let door = Door::close(guard, listener, config.knock_port).await?;
+    info!(
+        "event=knock_required udp_port={} open_seconds={}",
+        config.knock_port,
+        config.knock_open_time.as_secs_f64()
+    );
+    Ok(Some(door))
+}
+
+/// The next thing that happens at the door, and never anything without one.
+async fn turn(door: &mut Option<Door>, listener: &TcpListener) -> Option<Knock> {
+    match door {
+        Some(door) => door.turn(listener).await,
+        None => std::future::pending().await,
+    }
 }
 
 /// Runs the SSH server on an already-bound listener without applying the normal
@@ -117,12 +154,14 @@ pub async fn run_on_listener_unsandboxed_for_tests(
     executor_program: Option<OsString>,
 ) -> Result<()> {
     let state = Arc::new(AppState::bootstrap(config, executor_program)?);
-    run_with_listener_until_shutdown(state, listener, std::future::pending()).await
+    let door = close_door(&state, &listener).await?;
+    run_with_listener_until_shutdown(state, listener, door, std::future::pending()).await
 }
 
 async fn run_with_listener_until_shutdown<F>(
     state: Arc<AppState>,
     listener: TcpListener,
+    mut door: Option<Door>,
     shutdown: F,
 ) -> Result<()>
 where
@@ -136,8 +175,23 @@ where
             _ = &mut shutdown => {
                 break;
             }
+            knock = turn(&mut door, &listener) => {
+                if let Some(knock) = knock {
+                    state.log_knock(knock);
+                }
+            }
             accepted = listener.accept() => {
                 let (socket, peer_addr) = accepted?;
+                // The kernel lets nobody else in, if it has the filter.
+                if door.as_ref().is_some_and(|door| !door.is_open(peer_addr.ip())) {
+                    state.metrics.record_rejected_connection("no-knock");
+                    state.warn_limited(
+                        None,
+                        "no-knock",
+                        format!("event=connection_rejected peer={peer_addr} reason=no-knock"),
+                    );
+                    continue;
+                }
                 let state = Arc::clone(&state);
                 let ssh_config = Arc::clone(&ssh_config);
 
@@ -365,6 +419,27 @@ impl AppState {
                 penalty.duration.as_secs_f64(),
                 penalty.failures
             );
+        }
+    }
+
+    /// Anybody can send a packet from any address, so those without effect are logged
+    /// seldom and not for each address.
+    fn log_knock(&self, knock: Knock) {
+        match knock {
+            Knock::Opened { source, key } => info!(
+                "event=knock source={source} key={key} seconds={}",
+                self.config.knock_open_time.as_secs_f64()
+            ),
+            Knock::Refused { source, reason } => self.warn_limited(
+                None,
+                "knock-refused",
+                format!("event=knock_refused source={source} reason={reason:?}"),
+            ),
+            Knock::Failed(err) => self.warn_limited(
+                None,
+                "knock-failed",
+                format!("event=knock_failed error={err}"),
+            ),
         }
     }
 
