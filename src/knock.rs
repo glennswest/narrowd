@@ -44,8 +44,14 @@ const MAX_CHECKS: u32 = 100;
 /// What came of a packet.
 #[derive(Debug)]
 pub enum Knock {
-    Opened { source: IpAddr, key: String },
-    Refused { source: IpAddr, reason: &'static str },
+    Opened {
+        source: IpAddr,
+        key: String,
+    },
+    Refused {
+        source: IpAddr,
+        reason: &'static str,
+    },
     Failed(io::Error),
 }
 
@@ -353,13 +359,16 @@ mod tests {
     }
 
     fn signed(key: &PrivateKey, namespace: &str, line: &str) -> String {
-        let signature =
-            SshSig::sign(key, namespace, HashAlg::Sha512, line.as_bytes()).unwrap();
+        let signature = SshSig::sign(key, namespace, HashAlg::Sha512, line.as_bytes()).unwrap();
         format!("{line}{}", signature.to_pem(LineEnding::LF).unwrap())
     }
 
     fn knock(key: &PrivateKey, time: u64, random: &str) -> String {
-        signed(key, NAMESPACE, &format!("stormssh-knock 1 {time} {random}\n"))
+        signed(
+            key,
+            NAMESPACE,
+            &format!("stormssh-knock 1 {time} {random}\n"),
+        )
     }
 
     /// One that has been there for an hour.
@@ -384,7 +393,10 @@ mod tests {
         // As it comes over an IPv6 socket.
         let mapped = address("::ffff:192.0.2.1");
         let by = guard.take(packet.as_bytes(), mapped, now, NOW).unwrap();
-        assert_eq!(by, key.public_key().fingerprint(HashAlg::Sha256).to_string());
+        assert_eq!(
+            by,
+            key.public_key().fingerprint(HashAlg::Sha256).to_string()
+        );
         assert!(guard.is_open(own, now) && guard.is_open(mapped, now));
         assert!(!guard.is_open(other, now));
         assert!(guard.is_open(own, now + Duration::from_secs(59)));
@@ -563,8 +575,19 @@ mod tests {
         use tokio::net::TcpStream;
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let place = listener.local_addr().unwrap();
-        let connect = || tokio::time::timeout(Duration::from_millis(500), TcpStream::connect(place));
-        limit(&listener, &[address("127.0.0.2")]).unwrap();
+        let connect =
+            || tokio::time::timeout(Duration::from_millis(500), TcpStream::connect(place));
+        // That takes CAP_NET_ADMIN. deploy/build-narrowd.sh in stormshell-admin runs this
+        // test with it.
+        match limit(&listener, &[address("127.0.0.2")]) {
+            Err(err)
+                if err.kind() == io::ErrorKind::PermissionDenied
+                    && std::env::var_os("NEEDS_NET_ADMIN").is_none() =>
+            {
+                return eprintln!("not tested: {err}");
+            }
+            result => result.unwrap(),
+        }
         // No answer at all, and no refusal.
         assert!(connect().await.is_err());
         limit(&listener, &[address("127.0.0.1"), address("127.0.0.2")]).unwrap();

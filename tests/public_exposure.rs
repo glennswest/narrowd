@@ -661,7 +661,14 @@ async fn the_port_is_closed_until_a_known_key_knocks() -> Result<()> {
         .send_to(good.as_bytes(), ("127.0.0.1", knock_port))
         .await?;
     sleep(Duration::from_millis(100)).await;
-    let session = connect_client(addr).await?;
+    let mut session = connect_client(addr).await?;
+    let login = session
+        .authenticate_publickey(
+            &daemon_username()?,
+            PrivateKeyWithHashAlg::new(Arc::new(key), None),
+        )
+        .await?;
+    assert!(login.success());
     sleep(Duration::from_millis(2200)).await;
     assert!(is_closed().await);
     // The same packet does not open it again, and the connection is still there.
@@ -669,12 +676,7 @@ async fn the_port_is_closed_until_a_known_key_knocks() -> Result<()> {
         .send_to(good.as_bytes(), ("127.0.0.1", knock_port))
         .await?;
     assert!(is_closed().await);
-    let mut session = session;
-    let user = daemon_username()?;
-    let login = session
-        .authenticate_publickey(&user, PrivateKeyWithHashAlg::new(Arc::new(key), None))
-        .await?;
-    assert!(login.success());
+    session.channel_open_session().await?;
 
     task.abort();
     Ok(())

@@ -124,7 +124,7 @@ With `KnockKeysFile` nobody can connect until a signed UDP packet has come from 
 
 - **The packet** is the line `stormssh-knock 1 SECONDS RANDOM` and what `ssh-keygen -Y sign -n knock@stormssh` makes of it. `SECONDS` is the time since 1970, and `RANDOM` is 32 hexadecimal digits.
 - **It counts once**, and only if its time is within two minutes of ours and it is not older than the service. So the clocks have to be right.
-- **Others see no port:** a classic BPF filter at the listening socket makes the kernel drop their packets, without an answer (`tcp_filter` in `net/ipv4/tcp_ipv4.c`, Linux mainline at 204d9a62039b). Where the kernel has no such filter, the connection is closed at once, and the port can be seen.
+- **Others see no port:** a classic BPF filter at the listening socket makes the kernel drop their packets, without an answer (`tcp_filter` in `net/ipv4/tcp_ipv4.c`, Linux mainline at 204d9a62039b). The daemon needs `CAP_NET_ADMIN` for that (`net/core/sock.c`), which root has, but not in every container. Without it the log has `event=knock_filter result=failure`, connections are closed at once, and the port can be seen.
 - **Connections go on** when the time is over. At most 128 addresses are open at once.
 - A knock opens the port and nothing else: the login is the same as without it, and penalties count.
 - It does not work with `--listener-on-stdin`, because before the first connection nobody would hear a knock. The daemon refuses to start then.
