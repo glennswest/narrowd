@@ -1835,8 +1835,7 @@ where
 }
 
 /// The usable ones of the host keys, or a new one at the first path. RSA keys are
-/// left out: the `rsa` crate's private-key operations can leak through their
-/// timing (RUSTSEC-2023-0071), and every client can use another key.
+/// left out for now (stormshell-admin#71); every client can use another key.
 fn load_host_keys(paths: &[PathBuf]) -> Result<Vec<PrivateKey>> {
     let first = paths.first().context("no HostKey is configured")?;
     let mut keys: Vec<PrivateKey> = Vec::new();
