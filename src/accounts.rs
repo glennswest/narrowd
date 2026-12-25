@@ -18,7 +18,7 @@ use anyhow::{Context, Result, bail};
 use nix::fcntl::OFlag;
 use nix::unistd::{Gid, Group, Uid, User};
 use russh::keys::signature::Verifier;
-use russh::keys::ssh_encoding::{Decode, Encode, Reader};
+use russh::keys::ssh_encoding::{Decode, Decoder, Encode};
 use russh::keys::ssh_key::{Algorithm, Certificate, HashAlg, PublicKey, Signature};
 use serde::{Deserialize, Serialize};
 use tokio::io::AsyncReadExt;
@@ -74,7 +74,7 @@ const CERTIFICATE: &str = "-cert-v01@openssh.com";
 
 impl Credential {
     fn read(blob: &[u8]) -> Result<Self> {
-        let name = String::decode(&mut &blob[..])?;
+        let name = String::decode(&mut Decoder::new(blob)?)?;
         Ok(if name.ends_with(CERTIFICATE) {
             Self::Certificate(Box::new(Certificate::from_bytes(blob)?))
         } else {
@@ -109,8 +109,7 @@ impl LoginProof {
         if !(20..=64).contains(&self.session_id.len()) {
             bail!("no session identifier");
         }
-        let mut request = self.request.as_slice();
-        let reader = &mut request;
+        let reader = &mut Decoder::new(self.request.as_slice())?;
         let kind = u8::decode(reader)?;
         let name = String::decode(reader)?;
         let service = String::decode(reader)?;
@@ -136,9 +135,9 @@ impl LoginProof {
         };
         let key = credential.key();
         check_algorithm(&key.algorithm(), &algorithm)?;
-        let mut signature = self.signature.as_slice();
+        let mut signature = Decoder::new(self.signature.as_slice())?;
         let decoded = Signature::decode(&mut signature)?;
-        if !signature.is_empty() || decoded.algorithm() != algorithm {
+        if !signature.is_finished() || decoded.algorithm() != algorithm {
             bail!("the signature has another algorithm than the request");
         }
         let mut message = Vec::new();
